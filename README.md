@@ -21,13 +21,18 @@ The upstream provider guide describes an unscoped namespace. Vibe 3.2.7 actually
 
 ## Test locally (no account needed)
 
-Requirements: Node 24, Python 3.12 and uv, Linux with unprivileged user/network namespaces. Install genuine Vibe from PyPI, then npm dependencies:
+Run the HTTP tests and Worker syntax check locally with Node 24 before pushing. GitHub Actions no longer runs them on pushes or pull requests.
+
+```sh
+npm ci --ignore-scripts
+npm run check
+```
+
+The separate ACP integration test requires Python 3.12, uv and Linux with unprivileged user/network namespaces:
 
 ```sh
 uv tool install --python 3.12 mistral-vibe==3.2.7
-npm ci --ignore-scripts
-npm test
-ACP_BINARY="$(command -v vibe-acp)" ./test-live/offline.sh
+ACP_BINARY="$(command -v vibe-acp)" npm run test:real
 ```
 
 The real-harness test starts an isolated home/config and a synthetic local OpenAI-compatible inference endpoint. The script starts a network namespace with only loopback, and enables no external networking; do not run the live test without isolation. Vibe executes actual ACP discovery, prompt, streaming, MCP discovery and tool transport. It does not use actual Mistral inference or account credentials. The fixture emits deterministic model responses and token usage.
