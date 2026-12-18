@@ -1,0 +1,23 @@
+enable_telemetry = false
+enable_otel = false
+enable_auto_approve = false
+default_approval_policy = "ask"
+outside_workdir = "deny"
+disabled_tools = ["bash", "write_file", "edit", "read_file", "skill", "todo", "web_search", "subagent", "web_fetch"]
+[experiments]
+enable = false
+[tools.bash]
+permission = "never"
+allowlist = []
+[tools.read_file]
+permission = "never"
+[tools.write_file]
+permission = "never"
+[tools.edit]
+permission = "never"
+[tools.skill]
+permission = "never"
+[tools.web_fetch]
+permission = "never"
+[tools.web_search]
+permission = "never"
