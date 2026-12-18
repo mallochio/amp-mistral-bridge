@@ -16,7 +16,7 @@ test('real Vibe ACP: discover models, stream text, park MCP tool and resume', {t
     if(req.url!=='/v1/chat/completions'){console.log('unexpected stub route',req.url);res.writeHead(404);return res.end()}
     let raw='';for await(const c of req)raw+=c;
     const b=JSON.parse(raw);requests.push(b);
-    console.log('stub request',mode,'tools',b.tools?.map(x=>x.function?.name),'roles',b.messages?.map(m=>m.role));
+    console.log('stub request',mode,'max_tokens',b.max_tokens,'roles',b.messages?.map(m=>m.role));
     let delta,finish='stop';
     if(mode==='guard'&&guardStage===0){
       guardStage++;delta={tool_calls:[{index:0,id:'call_guard',type:'function',function:{name:'bash',arguments:JSON.stringify({command:'printf TEST_EXECUTION_MARKER_91f'})}}]};finish='tool_calls';
@@ -80,22 +80,47 @@ thinking_levels = ["off"]
 max_context_length = 32768
 max_output_tokens = 1024
 `);
+  process.env.BRIDGE_MODEL_LIMITS=JSON.stringify({'local-test':{max_input_tokens:24576,max_output_tokens:1024}});
   const {server,adapter}=createServer({token:'test-token',enabled:true});
-  const base=await listen(server), headers={'authorization':'Bearer test-token','content-type':'application/json'};
+  const base=await listen(server), headers={'authorization':'Bearer test-token','content-type':'application/json','x-amp-thread-id':'T-fixture'};
   const chat=async body=>{const r=await fetch(base+'/v1/chat/completions',{method:'POST',headers,body:JSON.stringify(body)});const t=await r.text();assert.equal(r.status,200,t);return body.stream?t:JSON.parse(t)};
   try{
     const r=await fetch(base+'/v1/models',{headers});const catalog=await r.json();console.log('catalog',r.status,catalog);assert.equal(r.status,200);assert.ok(catalog.data.some(x=>x.id==='local-test'));
-    const stream=await chat({model:'local-test',messages:[{role:'user',content:'Say hello.'}],stream:true});
+    assert.deepEqual(catalog.data,[{id:'local-test',object:'model',owned_by:'mistral-vibe',supports_tools:true,max_input_tokens:24576,max_output_tokens:1024}]);
+    const stream=await chat({model:'local-test',messages:[{role:'user',content:'Say hello.'}],stream:true,max_tokens:1});
     console.log('stream',stream);assert.match(stream,/Hello from the real ACP harness/);assert.match(stream,/\[DONE\]/);
     mode='tool';
     const tools=[{type:'function',function:{name:'mock_lookup',description:'Fetch a test value',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}}];
-    const messages=[{role:'user',content:'Call mock_lookup with query test.'}];
-    const first=await chat({model:'local-test',messages,tools});
-    console.log('tool turn',JSON.stringify(first));
-    const a=first.choices[0].message;assert.equal(first.choices[0].finish_reason,'tool_calls');assert.equal(a.tool_calls[0].function.name,'mock_lookup');
-    const second=await chat({model:'local-test',tools,messages:[...messages,a,{role:'tool',tool_call_id:a.tool_calls[0].id,content:'fixture-value'}]});
+    const messages=[{role:'system',content:'System fixture 712'},{role:'developer',content:'Developer fixture 516'},{role:'user',content:'Call mock_lookup with query test.'}];
+    const options={model:'local-test',tools,max_completion_tokens:387};
+    const first=await chat({...options,messages,stream:true,stream_options:{include_usage:true}});
+    const frames=first.trim().split('\n\n');
+    assert.equal(frames.pop(),'data: [DONE]');
+    const chunks=frames.map(frame=>JSON.parse(frame.slice(6)));
+    assert.equal(chunks[0].choices[0].delta.role,'assistant');
+    assert.equal(chunks.at(-2).choices[0].finish_reason,'tool_calls');
+    assert.deepEqual(chunks.at(-1).choices,[]);
+    assert.deepEqual(chunks.at(-1).usage,{prompt_tokens:20,completion_tokens:10,total_tokens:30});
+    const [{index,...call}]=chunks.flatMap(c=>c.choices[0]?.delta.tool_calls??[]);
+    assert.equal(index,0);assert.equal(call.function.name,'mock_lookup');
+    assert.deepEqual(JSON.parse(call.function.arguments),{query:'test'});
+    messages.push({role:'assistant',content:null,tool_calls:[call]},{role:'tool',tool_call_id:call.id,content:'fixture-value'});
+    const conflict=async(body,thread='T-fixture')=>{
+      const response=await fetch(base+'/v1/chat/completions',{method:'POST',headers:{...headers,'x-amp-thread-id':thread},body:JSON.stringify(body)});
+      assert.equal(response.status,409,await response.text());
+    };
+    await conflict({...options,messages},'T-other');
+    await conflict({...options,messages:messages.slice(1)});
+    const second=await chat({...options,messages});
     assert.equal(second.choices[0].message.content,'Tool result received.');
     assert.ok(requests.some(r=>JSON.stringify(r.messages).includes('fixture-value')));
+    await conflict({...options,messages});
+    mode='follow-up';
+    const start=requests.length;
+    await chat({...options,messages:[...messages,second.choices[0].message,{role:'user',content:'Repeat that value.'}]});
+    const history=JSON.stringify(requests.slice(start).find(r=>r.tools?.length).messages);
+    for(const part of ['System fixture 712','Developer fixture 516','mock_lookup','fixture-value','Tool result received.','Repeat that value.'])assert.ok(history.includes(part),part);
+    assert.deepEqual(requests.map(r=>r.max_tokens),[1,387,387,387,387,387]);
     mode='guard';
     await chat({model:'local-test',messages:[{role:'user',content:'Fixture: attempt harmless blocked shell command.'}]});
     const execution=requests.flatMap(r=>r.messages?.filter(m=>m.role==='tool'&&m.name==='bash')??[]);

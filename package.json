@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "test:real": "node --test test-live/*.test.mjs",
+    "test:real": "./test-live/offline.sh",
     "start": "node src/server.mjs"
   },
   "dependencies": {
