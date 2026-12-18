@@ -20,3 +20,26 @@ test('unknown tool result fails closed without starting ACP',async()=>{
 test('multimodal input rejected rather than silently discarded',async()=>{
   const a=new Adapter();await assert.rejects(a.complete({model:'fixture',messages:[{role:'user',content:[{type:'image_url',image_url:{url:'ignored'}}]}]}).next(),{status:400});
 });
+test('reject invalid limits and unconfigured models before ACP startup',async()=>{
+  const a=new Adapter({limits:{fixture:{max_input_tokens:1000,max_output_tokens:128}}});
+  const body={model:'fixture',messages:[{role:'user',content:'hi'}]};
+  for(const options of [{max_tokens:0},{max_completion_tokens:129},{max_tokens:1.5},{max_tokens:2,max_completion_tokens:1}]){
+    await assert.rejects(a.complete({...body,...options}).next(),{status:400});
+  }
+  await assert.rejects(a.complete({...body,model:'other'}).next(),{status:404});
+});
+test('stream usage follows the finish chunk only when requested',async()=>{
+  for(const include_usage of [true,false]){
+    const {text}=await request({data:{model:'fixture',messages:[{role:'user',content:'hi'}],stream:true,stream_options:{include_usage}}});
+    const frames=text.trim().split('\n\n');
+    assert.equal(frames.pop(),'data: [DONE]');
+    const chunks=frames.map(f=>JSON.parse(f.slice(6)));
+    if(include_usage){
+      const last=chunks.pop();
+      assert.deepEqual(last.choices,[]);
+      assert.deepEqual(last.usage,{prompt_tokens:1,completion_tokens:1,total_tokens:2});
+    }
+    assert.ok(chunks.every(c=>c.usage===(include_usage?null:undefined)));
+    assert.equal(chunks.at(-1).choices[0].finish_reason,'stop');
+  }
+});

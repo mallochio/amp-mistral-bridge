@@ -6,6 +6,9 @@ outside_workdir = "deny"
 disabled_tools = ["bash", "write_file", "edit", "read_file", "skill", "todo", "web_search", "subagent", "web_fetch"]
 [experiments]
 enable = false
+[session_logging]
+enabled = false
+generate_titles = false
 [tools.bash]
 permission = "never"
 allowlist = []

@@ -15,10 +15,10 @@ export default {
     if(!env.MISTRAL_API_KEY||!env.CONTAINER_TOKEN)return error(503,'Container secrets not configured.');
     if(!((path==='/v1/models'&&request.method==='GET')||(path==='/v1/chat/completions'&&request.method==='POST')))return error(404,'Not found.');
     try{
-      const headers=new Headers(request.headers);
-      headers.set('authorization','Bearer '+env.CONTAINER_TOKEN);
-      // Do not forward the public gateway credential or unrelated client headers.
-      headers.delete('cookie');
+      const headers=new Headers({authorization:'Bearer '+env.CONTAINER_TOKEN});
+      for(const key of ['content-type','x-amp-thread-id']){
+        if(request.headers.has(key))headers.set(key,request.headers.get(key));
+      }
       return await env.VIBE.getByName('private-single-user').fetch(new Request(request,{headers}));
     }catch{return error(503,'Container unavailable. Check deployment logs.')}
   }
@@ -34,6 +34,7 @@ export class VibeContainer extends DurableObject {
     if(!c.running){
       c.start({image:c.images.base,instance:'basic',enableInternet:true,env:{
         ENABLE_VIBE_ADAPTER:'true',CONTAINER_TOKEN:this.env.CONTAINER_TOKEN,
+        BRIDGE_MODEL_LIMITS:this.env.BRIDGE_MODEL_LIMITS??'{}',
         MISTRAL_API_KEY:this.env.MISTRAL_API_KEY
       }});
     }

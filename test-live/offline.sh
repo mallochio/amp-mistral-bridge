@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 # New Linux user/network namespace: only loopback, no default route.
-exec unshare -Urn sh -ec '
+exec env -i PATH="$PATH" ACP_BINARY="${ACP_BINARY:-vibe-acp}" unshare -Urn sh -ec '
 python3 - <<'"'"'PY'"'"'
 import socket,fcntl,struct
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)

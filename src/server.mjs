@@ -12,6 +12,11 @@ async function body(req){
   try{return JSON.parse(Buffer.concat(chunks).toString())}catch{throw fail(400,'Invalid JSON.')}
 }
 const reply=(res,status,value)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(value))};
+function tokens(u={}){
+  const prompt_tokens=(u.input??0)+(u.cacheRead??0)+(u.cacheWrite??0);
+  const completion_tokens=u.output??0;
+  return {prompt_tokens,completion_tokens,total_tokens:prompt_tokens+completion_tokens};
+}
 export function createServer({adapter=new Adapter(),token=process.env.CONTAINER_TOKEN,enabled=process.env.ENABLE_VIBE_ADAPTER==='true'}={}){
   const server=http.createServer(async(req,res)=>{
     const ac=new AbortController();
@@ -27,23 +32,28 @@ export function createServer({adapter=new Adapter(),token=process.env.CONTAINER_
       const input=await body(req);
       const id='chatcmpl-'+randomUUID(), created=Math.floor(Date.now()/1000), model=input?.model;
       const base={id,created,model};
-      const events=adapter.complete(input,ac.signal);
-      let started=false,final;
-      const writeChunk=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({...base,object:'chat.completion.chunk',choices:[{index:0,delta,finish_reason}]})+'\n\n');
+      const events=adapter.complete(input,ac.signal,req.headers['x-amp-thread-id']);
+      let started=false,final,sent='';
+      const includeUsage=input?.stream_options?.include_usage===true;
+      const emit=(choices,usage)=>res.write('data: '+JSON.stringify({...base,object:'chat.completion.chunk',choices,usage})+'\n\n');
+      const writeChunk=(delta,finish_reason=null)=>emit([{index:0,delta,finish_reason}],includeUsage?null:undefined);
       for await(const e of events){
         if(input.stream&&!started){res.writeHead(200,{'content-type':'text/event-stream','cache-control':'no-cache, no-transform','x-accel-buffering':'no'});writeChunk({role:'assistant'});started=true}
-        if(e.type==='text'&&input.stream)writeChunk({content:e.text});
+        if(e.type==='text'&&input.stream){sent+=e.text;writeChunk({content:e.text})}
         if(e.type==='final'){final=e;
           if(input.stream){
+            const content=e.message.content??'';
+            if(!content.startsWith(sent))throw fail(502,'Inconsistent ACP text stream.');
+            if(content.length>sent.length)writeChunk({content:content.slice(sent.length)});
             if(e.message.tool_calls)writeChunk({tool_calls:e.message.tool_calls.map((c,index)=>({...c,index}))});
             writeChunk({},e.finish);
+            if(includeUsage)emit([],tokens(e.usage));
           }
         }
       }
-      if(input.stream){res.end('data: [DONE]\n\n');return}
       if(!final)throw fail(502,'No ACP response.');
-      const u=final.usage;
-      reply(res,200,{...base,object:'chat.completion',choices:[{index:0,message:final.message,finish_reason:final.finish}],usage:{prompt_tokens:u?.input??0,completion_tokens:u?.output??0,total_tokens:u?.totalTokens??0}});
+      if(input.stream){res.end('data: [DONE]\n\n');return}
+      reply(res,200,{...base,object:'chat.completion',choices:[{index:0,message:final.message,finish_reason:final.finish}],usage:tokens(final.usage)});
     }catch(e){
       const error={message:e.status?e.message:'Internal adapter error.',type:'adapter_error',code:e.status??500};
       if(res.headersSent){res.end('data: '+JSON.stringify({error})+'\n\n');}
