@@ -19,6 +19,31 @@ The Worker is only an authenticated transport. A normal inference request starts
 
 The upstream provider guide describes an unscoped namespace. Vibe 3.2.7 actually publishes per-session namespaces such as `mcp_pi_1`. The adapter adds a discovery instruction: use `search_tool_functions` (best_match, details) and then the exact discovered TypeScript path.
 
+## Vibe as a tool (no host)
+
+`src/vibe-tool.mjs` is a second, simpler way to reach Vibe from Amp: a local MCP server with one tool, `vibe`, that runs a single task in Vibe's headless mode (`vibe --prompt-file ... --output json`) on the machine or orb the thread already uses. Amp's own model stays in charge and delegates a task to Vibe, so nothing needs a public address, a relay token or a container. It does not make Vibe the model of a Puck conversation; only the hosted adapter below does that.
+
+```json
+"amp.mcpServers": {
+  "vibe": {
+    "command": "node",
+    "args": ["/absolute/path/to/amp-mistral-bridge/src/vibe-tool.mjs"],
+    "env": { "MISTRAL_API_KEY": "${MISTRAL_API_KEY}" }
+  }
+}
+```
+
+Install Vibe first (`uv tool install mistral-vibe==3.2.7`) and run `npm ci --omit=dev --ignore-scripts` in this repository. The tool takes `prompt`, `access` (`read` or `edit`), `workdir`, `session_id` to continue an earlier call, and `max_turns`. It returns Vibe's final text, the session ID, token usage, Vibe's own cost figure, and an `outcome` that names the limit when one ended the run (`turn_limit`, `price_limit`, `token_limit`).
+
+What the server enforces on every run:
+
+- Vibe gets an explicit tool allowlist: `read_file` for `read`, plus `write_file` and `edit` for `edit`. Headless Vibe denies every other tool call, including `bash`, background processes, and calls made from its script tool or by child agents it starts. There is no shell access: Vibe runs `bash` only under full auto-approval, and that shell's environment holds the provider key. So Vibe cannot list or search files; the caller names them.
+- The working directory must be inside the server's root (`VIBE_TOOL_ROOT`, default the directory the server starts in), and Vibe is refused access outside it.
+- Vibe starts with a short list of environment variables (`PATH`, `HOME`, `VIBE_HOME`, locale, `TMPDIR`, `MISTRAL_API_KEY`, and any named in `VIBE_TOOL_PASS_ENV`), so other tokens in the server's environment do not reach it. Telemetry, update checks, session titles and auto-approval are switched off whatever the user's Vibe configuration says.
+- Limits per call: `VIBE_TOOL_MAX_TURNS` (12 model calls), `VIBE_TOOL_MAX_TOKENS` (200,000), `VIBE_TOOL_TIME_LIMIT` (300 seconds) and `VIBE_TOOL_MAX_PRICE` (0 dollars). Vibe prices calls from the model's list price, so with the default of 0 a model that has a price gets one call and then stops with `price_limit`. Whether Vibe reports a cost for calls that a Mistral plan's allowance covers has not been tested; if it does, set `VIBE_TOOL_MAX_PRICE` to a per-call ceiling. None of these is a billing cap: only the Mistral account's own settings decide what can be charged.
+
+Files Vibe reads go to the configured model provider. This has run only against a scripted local endpoint, never against Mistral.
+
 ## Test locally (no account needed)
 
 Run the HTTP tests and Worker syntax check locally with Node 24 before pushing. GitHub Actions no longer runs them on pushes or pull requests.
@@ -35,7 +60,7 @@ uv tool install --python 3.12 mistral-vibe==3.2.7
 ACP_BINARY="$(command -v vibe-acp)" npm run test:real
 ```
 
-The real-harness test starts an isolated home/config and a synthetic local OpenAI-compatible inference endpoint. The script starts a network namespace with only loopback, and enables no external networking; do not run the live test without isolation. Vibe executes actual ACP discovery, prompt, streaming, MCP discovery and tool transport. It does not use actual Mistral inference or account credentials. The fixture emits deterministic model responses and token usage.
+The same command runs the tool's tests in `test-live/vibe-tool.test.mjs`, which drive the MCP server through a real client and a real `vibe` binary. The real-harness test starts an isolated home/config and a synthetic local OpenAI-compatible inference endpoint. The script starts a network namespace with only loopback, and enables no external networking; do not run the live test without isolation. Vibe executes actual ACP discovery, prompt, streaming, MCP discovery and tool transport. It does not use actual Mistral inference or account credentials. The fixture emits deterministic model responses and token usage.
 
 ## Amp/Puck connection (after permission and hardening)
 
