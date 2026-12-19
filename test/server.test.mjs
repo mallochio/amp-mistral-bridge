@@ -13,9 +13,13 @@ test('disabled by default/explicit opt-in',async()=>assert.equal((await request(
 test('models discovery response',async()=>assert.equal(JSON.parse((await request({method:'GET',path:'/v1/models'})).text).data[0].id,'fixture'));
 test('nonstream response',async()=>assert.equal(JSON.parse((await request()).text).choices[0].message.content,'Hi'));
 test('SSE framing and completion',async()=>{const r=await request({data:{model:'fixture',messages:[{role:'user',content:'hi'}],stream:true}});assert.match(r.text,/"content":"Hi"/);assert.match(r.text,/\[DONE\]/)});
-test('unknown tool result fails closed without starting ACP',async()=>{
-  const a=new Adapter();const stream=a.complete({model:'fixture',messages:[{role:'tool',tool_call_id:'call_expired',content:'result'}]});
-  await assert.rejects(stream.next(),{status:409});
+test('only thread-bound tool requests can start or resume ACP',async()=>{
+  const a=new Adapter();
+  const initial={model:'fixture',messages:[{role:'user',content:'lookup'}],tools:[{type:'function',function:{name:'lookup'}}]};
+  const result={model:'fixture',messages:[{role:'tool',tool_call_id:'call_expired',content:'result'}]};
+  await assert.rejects(a.complete(initial).next(),{status:400});
+  await assert.rejects(a.complete(result,undefined,' ').next(),{status:400});
+  await assert.rejects(a.complete(result,undefined,'T-fixture').next(),{status:409});
 });
 test('multimodal input rejected rather than silently discarded',async()=>{
   const a=new Adapter();await assert.rejects(a.complete({model:'fixture',messages:[{role:'user',content:[{type:'image_url',image_url:{url:'ignored'}}]}]}).next(),{status:400});

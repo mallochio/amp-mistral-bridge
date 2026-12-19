@@ -5,43 +5,53 @@ import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {once} from 'node:events';
+import {randomUUID} from 'node:crypto';
 import {createServer} from '../src/server.mjs';
 
 const listen=async s=>{s.listen(0,'127.0.0.1');await once(s,'listening');return 'http://127.0.0.1:'+s.address().port};
 test('real Vibe ACP: discover models, stream text, park MCP tool and resume', {timeout:120000},async()=>{
   const home=await mkdtemp(join(tmpdir(),'vibe-real-test-'));
-  let mode='text',requests=[],toolStage=0,guardStage=0;
+  const guards=[['bash',{command:'printf TEST_EXECUTION_MARKER_91f'}],['read_file',{path:join(home,'marker')}],['write_file',{path:'blocked.txt',content:'unexpected'}]];
+  let mode='text',requests=[],toolStage=0,guardStage=0,discoveryRetries=0;
   const stub=http.createServer(async(req,res)=>{
-    if(req.url==='/v1/models'){res.setHeader('content-type','application/json');return res.end(JSON.stringify({object:'list',data:[{id:'local-test',object:'model'}]}))}
-    if(req.url!=='/v1/chat/completions'){console.log('unexpected stub route',req.url);res.writeHead(404);return res.end()}
+    if(req.method==='GET'&&['/v1/connectors/bootstrap','/v1/model-catalog'].includes(req.url.split('?')[0])){res.writeHead(404);return res.end()}
+    if(req.method==='GET'&&req.url==='/v1/models'){res.setHeader('content-type','application/json');return res.end(JSON.stringify({object:'list',data:[{id:'local-test',object:'model'}]}))}
+    if(req.method!=='POST'||req.url!=='/v1/chat/completions'){res.writeHead(403);return res.end()}
+    if(req.headers.authorization!=='Bearer fixture-only'){res.writeHead(401);return res.end()}
     let raw='';for await(const c of req)raw+=c;
     const b=JSON.parse(raw);requests.push(b);
     console.log('stub request',mode,'max_tokens',b.max_tokens,'roles',b.messages?.map(m=>m.role));
     let delta,finish='stop';
-    if(mode==='guard'&&guardStage===0){
-      guardStage++;delta={tool_calls:[{index:0,id:'call_guard',type:'function',function:{name:'bash',arguments:JSON.stringify({command:'printf TEST_EXECUTION_MARKER_91f'})}}]};finish='tool_calls';
+    if(mode==='guard'&&guardStage<guards.length){
+      const [name,args]=guards[guardStage++];
+      delta={tool_calls:[{index:0,id:'call_guard_'+guardStage,type:'function',function:{name,arguments:JSON.stringify(args)}}]};finish='tool_calls';
     }else if(mode==='guard'){
-      console.log('guard tool result',JSON.stringify(b.messages.filter(m=>m.role==='tool')).slice(-3000));delta={content:'Guard test complete.'};
+      delta={content:'Guard test complete.'};
+    }else if(mode==='follow-up'){
+      delta={content:JSON.stringify(b.messages).match(/fixture-[0-9a-f-]{36}/)?.[0]??'missing'};
     }else if(mode==='tool'&&toolStage<3){
       const results=b.messages.filter(m=>m.role==='tool');
-      console.log('tool stage',toolStage,'prior results',JSON.stringify(results).slice(-6000));
+      const result=results.at(-1)?.content??'';
+      // Vibe publishes MCP functions asynchronously. Only retry discovery, never execution.
+      if(toolStage===1&&result.includes('No matching tool functions')&&discoveryRetries===0){
+        discoveryRetries++;
+        toolStage=0;
+      }
       let fn,args;
       if(toolStage===0){fn='search_tool_functions';args={mode:'best_match',query:'mock_lookup'};}
       else if(toolStage===1){
-        const result=results.at(-1)?.content??'';
-        const match=result.match(/(?:mcp_)?pi(?:_\d+)?\.pi__mock_lookup/);
-        const exact=match?.[0]??'mcp_pi_1.pi__mock_lookup';
+        const exact=result.match(/mcp_pi_\d+\.pi__mock_lookup/)?.[0];
+        if(!exact){res.writeHead(400);return res.end('Missing discovery result')}
         fn='search_tool_functions';args={mode:'details',functions:[exact]};
       }else{
-        const result=results.at(-1)?.content??'';
-        const path=result.match(/tools\.(?:mcp_)?pi(?:_\d+)?\.pi__mock_lookup/)?.[0]??'tools.mcp_pi_1.pi__mock_lookup';
+        const path=result.match(/tools\.mcp_pi_\d+\.pi__mock_lookup/)?.[0];
+        if(!path){res.writeHead(400);return res.end('Missing tool details')}
         fn='run_typescript';args={code:'async function main() { return await '+path+'({query:"test"}); }'};
       }
       toolStage++;
-      delta={tool_calls:[{index:0,id:'call_mock_'+toolStage,type:'function',function:{name:fn,arguments:JSON.stringify(args)}}]};
+      delta={tool_calls:[{index:0,id:'call_mock_'+results.length,type:'function',function:{name:fn,arguments:JSON.stringify(args)}}]};
       finish='tool_calls';
     }else{
-      if(mode==='tool')console.log('tool results',JSON.stringify(b.messages.filter(m=>m.role==='tool')).slice(-3000));
       delta={content:mode==='tool'?'Tool result received.':'Hello from the real ACP harness.'};
     }
     const base={id:'chatcmpl-fixture',object:'chat.completion.chunk',created:Math.floor(Date.now()/1000),model:'local-test'};
@@ -59,8 +69,19 @@ test('real Vibe ACP: discover models, stream text, park MCP tool and resume', {t
   });
   const stubUrl=await listen(stub);
   const old={...process.env};
-  process.env.HOME=home;process.env.VIBE_HOME=home;process.env.LOCAL_TEST_KEY='fixture-only';process.env.ADAPTER_TEST_DIAGNOSTICS='1';
+  await writeFile(join(home,'marker'),'PRIVATE_FIXTURE');
+  const wrapper=join(home,'check-child');
+  await writeFile(join(home,'binary'),old.ACP_BINARY??'vibe-acp');
+  await writeFile(wrapper,`#!/bin/sh
+set -eu
+test -z "\${ADMIN_TOKEN-}\${GATEWAY_TOKEN-}\${CONTAINER_TOKEN-}\${UNRELATED_SECRET-}"
+exec "$(cat "$HOME/binary")" "$@"
+`,{mode:0o700});
+  process.env.ACP_BINARY=wrapper;
+  for(const key of ['ADMIN_TOKEN','GATEWAY_TOKEN','CONTAINER_TOKEN','UNRELATED_SECRET'])process.env[key]='must-not-inherit';
+  process.env.HOME=home;process.env.VIBE_HOME=home;process.env.ADAPTER_TEST_DIAGNOSTICS='1';
   for(const name of Object.keys(process.env))if(/(?:MISTRAL|OPENAI|ANTHROPIC|GOOGLE|GEMINI).*KEY/i.test(name))delete process.env[name];
+  process.env.MISTRAL_API_KEY='fixture-only';
   const config=await readFile(new URL('../vibe-config.toml',import.meta.url),'utf8');
   await writeFile(join(home,'config.toml'),`active_model = "local-test"
 enable_builtin_models = false
@@ -69,8 +90,8 @@ ${config}
 [[providers]]
 name = "localstub"
 api_base = "${stubUrl}/v1"
-api_key_env_var = "LOCAL_TEST_KEY"
-backend = "generic"
+api_key_env_var = "MISTRAL_API_KEY"
+backend = "mistral"
 [[models]]
 name = "local-test"
 alias = "local-test"
@@ -104,7 +125,8 @@ max_output_tokens = 1024
     const [{index,...call}]=chunks.flatMap(c=>c.choices[0]?.delta.tool_calls??[]);
     assert.equal(index,0);assert.equal(call.function.name,'mock_lookup');
     assert.deepEqual(JSON.parse(call.function.arguments),{query:'test'});
-    messages.push({role:'assistant',content:null,tool_calls:[call]},{role:'tool',tool_call_id:call.id,content:'fixture-value'});
+    const value='fixture-'+randomUUID();
+    messages.push({role:'assistant',content:null,tool_calls:[call]},{role:'tool',tool_call_id:call.id,content:value});
     const conflict=async(body,thread='T-fixture')=>{
       const response=await fetch(base+'/v1/chat/completions',{method:'POST',headers:{...headers,'x-amp-thread-id':thread},body:JSON.stringify(body)});
       assert.equal(response.status,409,await response.text());
@@ -113,18 +135,20 @@ max_output_tokens = 1024
     await conflict({...options,messages:messages.slice(1)});
     const second=await chat({...options,messages});
     assert.equal(second.choices[0].message.content,'Tool result received.');
-    assert.ok(requests.some(r=>JSON.stringify(r.messages).includes('fixture-value')));
+    assert.ok(requests.some(r=>JSON.stringify(r.messages).includes(value)));
     await conflict({...options,messages});
     mode='follow-up';
     const start=requests.length;
-    await chat({...options,messages:[...messages,second.choices[0].message,{role:'user',content:'Repeat that value.'}]});
+    const followup=await chat({...options,messages:[...messages,second.choices[0].message,{role:'user',content:'Repeat that value.'}]});
+    assert.equal(followup.choices[0].message.content,value);
     const history=JSON.stringify(requests.slice(start).find(r=>r.tools?.length).messages);
-    for(const part of ['System fixture 712','Developer fixture 516','mock_lookup','fixture-value','Tool result received.','Repeat that value.'])assert.ok(history.includes(part),part);
-    assert.deepEqual(requests.map(r=>r.max_tokens),[1,387,387,387,387,387]);
+    for(const part of ['System fixture 712','Developer fixture 516','mock_lookup',value,'Tool result received.','Repeat that value.'])assert.ok(history.includes(part),part);
+    assert.deepEqual(requests.map(r=>r.max_tokens),[1,...Array(5+discoveryRetries).fill(387)]);
     mode='guard';
     await chat({model:'local-test',messages:[{role:'user',content:'Fixture: attempt harmless blocked shell command.'}]});
-    const execution=requests.flatMap(r=>r.messages?.filter(m=>m.role==='tool'&&m.name==='bash')??[]);
-    assert.ok(execution.some(m=>m.content.includes('tool_denied') && m.content.includes('denied by approval policy')) || !requests.some(r=>r.tools?.some(t=>t.function?.name==='bash')), 'Expected explicit denial or no advertised bash tool');
+    const execution=requests.at(-1).messages.filter(m=>m.role==='tool');
+    for(const [name] of guards)assert.ok(execution.some(m=>m.name===name&&m.content.includes('tool_denied')),JSON.stringify(execution));
+    assert.ok(!JSON.stringify(requests).includes('PRIVATE_FIXTURE'));
     console.log('Safety note: Vibe still advertises native tools even with disabled_tools; prototype is not production-ready.');
   }finally{await adapter.close();server.closeAllConnections();server.close();stub.closeAllConnections();stub.close();for(const k of Object.keys(process.env))if(!(k in old))delete process.env[k];Object.assign(process.env,old);await rm(home,{recursive:true,force:true})}
 });

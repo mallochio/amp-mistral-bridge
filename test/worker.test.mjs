@@ -108,14 +108,45 @@ test('failed alarm persistence or intercept never starts the container',async t=
 });
 
 test('egress rebuilds provider headers and rejects other destinations and redirects',async t=>{
-  const {env}=fixture(t);
+  const {env,call}=fixture(t);
+  await call();
   const proxy=new MistralEgress({},env);
   const send=(url,method='GET')=>proxy.fetch(new Request(url,{method,headers:{cookie:'private'}}));
   const upstream=t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:307}));
+  for(const path of ['connectors/bootstrap?supports_mcp=true','model-catalog?surface=vibe-code']){
+    assert.equal((await send('https://api.mistral.ai/v1/'+path)).status,404);
+    assert.equal((await send('https://api.mistral.ai/v1/'+path,'POST')).status,403);
+  }
   for(const url of ['https://other.test/v1/models','https://api.mistral.ai/v1/files','https://api.mistral.ai/v1/models?a=b','http://api.mistral.ai/v1/models'])assert.equal((await send(url)).status,403);
   assert.equal(upstream.mock.callCount(),0);
   assert.equal((await send('https://api.mistral.ai/v1/chat/completions','POST')).status,502);
   const [url,init]=upstream.mock.calls[0].arguments;
   assert.equal(url,'https://api.mistral.ai/v1/chat/completions');assert.equal(init.redirect,'manual');
   assert.deepEqual(init.headers,{authorization:'Bearer '+env.MISTRAL_API_KEY,'content-type':'application/json'});
+});
+
+test('pilot counts concurrent upstream attempts, including failures, without monthly refill',async t=>{
+  const {env,call,storage}=fixture(t);
+  const proxy=new MistralEgress({},env);
+  const send=()=>proxy.fetch(new Request('https://api.mistral.ai/v1/chat/completions',{method:'POST'}));
+  const upstream=t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:500}));
+  assert.equal((await send()).status,429);
+  await call();
+  t.mock.timers.tick(330000);
+  assert.equal((await send()).status,429);
+  await call();await call('/admin/stop','admin','POST');
+  assert.equal((await send()).status,429);
+  await call('/admin/resume','admin','POST');await call();
+  const sync=t.mock.method(storage,'sync',async()=>{throw Error('storage offline')});
+  assert.equal((await send()).status,503);sync.mock.restore();
+  assert.equal(upstream.mock.callCount(),0);
+  // The uncertain reservation stays spent in this fixture.
+  assert.equal(storage.state.attempts,1);
+  const results=await Promise.all(Array.from({length:9},send));
+  assert.equal(results.filter(r=>r.status===500).length,7);
+  assert.equal(results.filter(r=>r.status===429).length,2);
+  t.mock.timers.setTime(reset);await call();
+  assert.equal((await send()).status,429);
+  assert.equal((await (await call('/admin/usage','admin')).json()).attempts,8);
+  assert.equal(upstream.mock.callCount(),7);
 });

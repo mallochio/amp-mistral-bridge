@@ -73,9 +73,16 @@ async function createProvider(limit) {
     modelRefreshIntervalMs:1800000,providerAllowedReadPaths:[],
     providerDeniedReadPaths:[resolve(process.env.HOME || '/'),resolve(process.env.VIBE_HOME||'/nonexistent'),'/proc','/sys','/etc','/app']
   },{cwd:dir,logDir:dir,onAnomaly:x=>console.warn('bridge anomaly',x.category),onWarn:x=>console.warn('bridge warning',x.category),
-    spawnChild(command,args,env,cwd){
-      delete env.CONTAINER_TOKEN;
-      delete env.GATEWAY_TOKEN;
+    spawnChild(command,args,parent,cwd){
+      // Pi passes through the host environment and enables read_file alongside MCP.
+      // Only the session-scoped client functions belong in a model adapter.
+      const env={};
+      for(const key of ['PATH','HOME','VIBE_HOME','SSL_CERT_FILE','MISTRAL_API_KEY','VIBE_ACTIVE_MODEL','VIBE_MODELS']){
+        if(parent[key]!==undefined)env[key]=parent[key];
+      }
+      env.VIBE_ENABLE_AUTO_APPROVE='false';
+      env.VIBE_DEFAULT_APPROVAL_POLICY='ask';
+      env.VIBE_ENABLED_TOOLS='["pi_[0-9]*_pi__*"]';
       if(limit)env.VIBE_AGENT_MAX_OUTPUT_TOKENS=String(limit);
       return spawn(command,args,{env,cwd});
     }
@@ -118,6 +125,7 @@ export class Adapter {
     const messages=body.messages.map(normalizeMessage);
     const tools=definitions(body.tool_choice==='none'?[]:body.tools);
     const last=messages.at(-1);
+    if((tools.length||last.role==='tool')&&!threadId?.trim())throw fail(400,'Tool requests require x-amp-thread-id.');
     let s, keep=false;
     try {
       if(last.role==='tool'){
