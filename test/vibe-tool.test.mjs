@@ -88,5 +88,5 @@ test('refuses bad input before starting Vibe',async t=>{
 test('says how to install Vibe when the binary is missing',async t=>{
   const {vibe}=await fixture(t,{VIBE_BINARY:'/nonexistent/vibe'});
   const result=await vibe({prompt:'x'});
-  assert.equal(result.isError,true);assert.match(result.content[0].text,/Vibe is not installed.*uv tool install mistral-vibe/);
+  assert.equal(result.isError,true);assert.match(result.content[0].text,/Vibe is not installed.*uv tool install --python 3\.12 mistral-vibe==3\.2\.7/);
 });

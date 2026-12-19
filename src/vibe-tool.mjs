@@ -51,7 +51,7 @@ export function describe(cfg){
       'Returns Vibe\'s final answer as `text`, a `session_id` for follow-up calls, token usage, and an `outcome` that is `finished` unless a limit ended the run early, such as `turn_limit` or `price_limit`.',
     inputSchema:{type:'object',required:['prompt'],additionalProperties:false,properties:{
       prompt:{type:'string',minLength:1,description:'The task for Vibe, complete on its own.'},
-      access:{type:'string',enum:Object.keys(ACCESS),default:'read',description:'What Vibe may do in the directory. It cannot list or search files or run commands, so name the files it needs in `prompt`. "read": read files. "edit": also create and change files.'},
+      access:{type:'string',enum:Object.keys(ACCESS),default:'read',description:'What Vibe may do in the directory. It can list a directory by reading it, but cannot search file contents or run commands, so name the files it needs in `prompt`. "read": read files. "edit": also create and change files.'},
       workdir:{type:'string',description:'Directory Vibe works in, absolute or relative to the workspace root. Defaults to the workspace root. Vibe cannot read or write outside it.'},
       session_id:{type:'string',description:'The `session_id` an earlier call returned, to continue that Vibe session with its history. Omit it to start a new session.'},
       max_turns:{type:'integer',minimum:1,maximum:cfg.maxTurns,description:`The most model calls Vibe may make for this task. Defaults to ${cfg.maxTurns}.`}
@@ -101,7 +101,7 @@ export async function runVibe(input,{env=process.env,signal}={}){
     signal?.addEventListener('abort',stop,{once:true});
     let code;
     try{[code]=await Promise.race([once(child,'close'),once(child,'error').then(([error])=>{throw error})])}
-    catch(error){throw Error(error.code==='ENOENT'?`Vibe is not installed: "${cfg.binary}" was not found. Install it with: uv tool install mistral-vibe`:error.message)}
+    catch(error){throw Error(error.code==='ENOENT'?`Vibe is not installed: "${cfg.binary}" was not found. Install it with: uv tool install --python 3.12 mistral-vibe==3.2.7`:error.message)}
     finally{clearTimeout(kill);signal?.removeEventListener('abort',stop)}
     let report;
     try{report=JSON.parse(await readFile(join(exportDir,'export.json'),'utf8'))}
