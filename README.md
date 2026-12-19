@@ -19,42 +19,6 @@ The Worker is only an authenticated transport. A normal inference request starts
 
 The upstream provider guide describes an unscoped namespace. Vibe 3.2.7 actually publishes per-session namespaces such as `mcp_pi_1`. The adapter adds a discovery instruction: use `search_tool_functions` (best_match, details) and then the exact discovered TypeScript path.
 
-## Vibe as a tool (no host)
-
-`src/vibe-tool.mjs` is a second, simpler way to reach Vibe from Amp: a local MCP server with one tool, `vibe`, that runs a single task in Vibe's headless mode (`vibe --prompt-file ... --output json`) on the machine or orb the thread already uses. Amp's own model stays in charge and delegates a task to Vibe, so nothing needs a public address, a relay token or a container. It does not make Vibe the model of a Puck conversation; only the hosted adapter below does that.
-
-The simplest way to use it is the Amp skill `running-mistral-vibe`. Its source is `skill/SKILL.md`, and `npm run build:skill` writes the installable skill to `dist/running-mistral-vibe/`: the instructions plus the server bundled into one file with esbuild, so the machine that runs it needs Node and Vibe but no checkout and no `npm install`.
-
-```sh
-npm ci --ignore-scripts && npm run build:skill
-amp skill add dist/running-mistral-vibe --global   # this machine only
-```
-
-To have it in every thread, including new orbs, copy `dist/running-mistral-vibe/` into the personal skills repository (`amp clone user-skills`) and push. Amp starts the server when it discovers the skill and shows the `vibe` tool once the skill is loaded. The server reads `MISTRAL_API_KEY` from the thread's environment: a personal Amp secret of that name in orbs, or the shell that started Amp on a local machine. Vibe itself is installed with `uv tool install --python 3.12 mistral-vibe==3.2.7`; the skill tells the agent to do that when the first call reports it missing. Keep `--python 3.12`: Vibe 3.2.7 ships prebuilt packages for Python 3.12 and later only, and on an older Python `uv` builds it from source, which took 6 minutes 44 seconds in a fresh orb against 2 seconds with the flag.
-
-To run the server from a checkout instead, run `npm ci --omit=dev --ignore-scripts` and add it to Amp's settings:
-
-```json
-"amp.mcpServers": {
-  "vibe": {
-    "command": "node",
-    "args": ["/absolute/path/to/amp-mistral-bridge/src/vibe-tool.mjs"],
-    "env": { "MISTRAL_API_KEY": "${MISTRAL_API_KEY}" }
-  }
-}
-```
-
-The tool takes `prompt`, `access` (`read` or `edit`), `workdir`, `session_id` to continue an earlier call, and `max_turns`. It returns Vibe's final text, the session ID, token usage, Vibe's own cost figure, and an `outcome` that names the limit when one ended the run (`turn_limit`, `price_limit`, `token_limit`).
-
-What the server enforces on every run:
-
-- Vibe gets an explicit tool allowlist: `read_file` for `read`, plus `write_file` and `edit` for `edit`. Headless Vibe denies every other tool call, including `bash`, background processes, and calls made from its script tool or by child agents it starts. There is no shell access: Vibe runs `bash` only under full auto-approval, and that shell's environment holds the provider key. Vibe's tool-search and script tools still start, but each tool call a script makes goes through the same allowlist. `read_file` on a directory returns its listing, so Vibe can list directories inside the working directory; it cannot search file contents, so the caller names the files.
-- The working directory must be inside the server's root (`VIBE_TOOL_ROOT`, default the directory the server starts in), and Vibe is refused access outside it.
-- Vibe starts with a short list of environment variables (`PATH`, `HOME`, `VIBE_HOME`, locale, `TMPDIR`, `MISTRAL_API_KEY`, and any named in `VIBE_TOOL_PASS_ENV`), so other tokens in the server's environment do not reach it. Telemetry, update checks, session titles and auto-approval are switched off whatever the user's Vibe configuration says.
-- Limits per call: `VIBE_TOOL_MAX_TURNS` (12 model calls), `VIBE_TOOL_MAX_TOKENS` (200,000), `VIBE_TOOL_TIME_LIMIT` (300 seconds) and `VIBE_TOOL_MAX_PRICE` (0 dollars). Vibe prices calls from the model's list price, so with the default of 0 a model that has a price gets one call and then stops with `price_limit`. With the one Mistral API key tested, Vibe reported a cost of 0 for every call to `mistral-large-4-0`, so the default did not stop any run; if a key makes Vibe report a cost, set `VIBE_TOOL_MAX_PRICE` to a per-call ceiling. A reported cost of 0 is Vibe's own figure, not a bill: whether Mistral counts these calls against a Vibe allowance or as API usage was not checked. None of these limits is a billing cap: only the Mistral account's own settings decide what can be charged.
-
-Files Vibe reads go to the configured model provider. The tool has run against Mistral from an Amp orb, both directly and through the skill; `TEST-RESULTS.md` lists what was checked.
-
 ## Test locally (no account needed)
 
 Run the HTTP tests and Worker syntax check locally with Node 24 before pushing. GitHub Actions no longer runs them on pushes or pull requests.
@@ -71,7 +35,7 @@ uv tool install --python 3.12 mistral-vibe==3.2.7
 ACP_BINARY="$(command -v vibe-acp)" npm run test:real
 ```
 
-The same command runs the tool's tests in `test-live/vibe-tool.test.mjs`, which drive the MCP server through a real client and a real `vibe` binary. The real-harness test starts an isolated home/config and a synthetic local OpenAI-compatible inference endpoint. The script starts a network namespace with only loopback, and enables no external networking; do not run the live test without isolation. Vibe executes actual ACP discovery, prompt, streaming, MCP discovery and tool transport. It does not use actual Mistral inference or account credentials. The fixture emits deterministic model responses and token usage.
+The real-harness test starts an isolated home/config and a synthetic local OpenAI-compatible inference endpoint. The script starts a network namespace with only loopback, and enables no external networking; do not run the live test without isolation. Vibe executes actual ACP discovery, prompt, streaming, MCP discovery and tool transport. It does not use actual Mistral inference or account credentials. The fixture emits deterministic model responses and token usage.
 
 ## Amp/Puck connection (after permission and hardening)
 
