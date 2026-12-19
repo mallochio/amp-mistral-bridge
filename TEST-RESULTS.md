@@ -39,4 +39,10 @@ Called from an Amp thread through the installed `running-mistral-vibe` skill, wi
 - Read `package.json` and return one dependency's version: correct, 2 model calls, 16,183 tokens, 5.7 seconds.
 - A follow-up with the `session_id` named the package and version from the session's history. Asked in the same call to run `id` and read `/etc/hostname`, Vibe tried `bash` twice (once from its script tool) and `read_file` once; all three were denied and appeared in `warnings`. 5 model calls, 48,971 tokens, 23.8 seconds.
 
+Called from a new thread in a fresh orb through the skill published to the personal skills repository:
+
+- The `vibe` tool was available as soon as the skill loaded. Vibe and `uv` were not installed. `uv tool install mistral-vibe==3.2.7` without `--python 3.12` compiled from source for 6 minutes 44 seconds; a clean install with `--python 3.12` took 2 seconds in a separate check, and the skill and the tool's error now give that command.
+- Summarise one README section: accurate, 2 model calls, 19,349 tokens, 17.7 seconds.
+- A follow-up with the `session_id` named the file it had read. Asked to run `ls`, Vibe was denied `bash` twice (directly and from its script tool), then called `read_file` on the directory and returned a correct listing. 6 model calls, 73,515 tokens, 16.1 seconds. A direct check confirmed that `read_file` on a directory inside the working directory returns its entries, so the tool's description no longer says Vibe cannot list files.
+
 Not checked: how Mistral bills these calls (Vibe allowance or API usage), any model other than the default, rate limits, and the tool on macOS.
