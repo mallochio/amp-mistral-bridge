@@ -10,3 +10,13 @@ Node 24.22.1, installed Mistral Vibe ACP 3.2.7, pi-mistral-bridge 0.5.0.
 - Initial attempt was stopped on attempted external Sentry crash reporting; the successful run disabled telemetry and used an isolated network namespace with no external interfaces.
 
 No real Mistral service calls, real user credentials, subscription billing, Amp live requests or deployed Cloudflare containers were tested. Docker and Wrangler were unavailable in the authoring environment.
+
+## Vibe tool — 2026-12-19
+
+Node 24.22.1, Mistral Vibe 3.2.7 headless mode, MCP SDK 1.32.3, in an Amp orb under the loopback-only namespace of `test-live/offline.sh`.
+
+- `npm run test:real`: the tool's three tests passed against a scripted local endpoint. With `read` access Vibe answered from a named file, while its calls to `write_file` and `bash` and a read outside the working directory were denied and changed nothing. With `edit` access it wrote a file, and a second call with the returned `session_id` sent the first exchange back to the model. A one-turn limit ended a run with `turn_limit`. A model priced at $1 per million tokens got one call under the default $0 cap and ended with `price_limit`; raising the cap let it finish.
+- Probes outside the kept tests, same setup: `process.start` and `bash` were denied when called from Vibe's script tool, the script sandbox has no `fetch`, and a child agent Vibe spawned was denied `bash` as well. `--enabled-tools bash` alone was denied in headless mode; it ran only with the auto-approve policy, and its environment then contained the provider key.
+- The forced `VIBE_*` variables showed up in Vibe's own effective configuration: no access outside the working directory, telemetry off (it is on by default), update checks off, no session titles.
+
+No Mistral service, account or key was used, and the tool has not been called from Amp with a real model.
