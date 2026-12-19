@@ -16,14 +16,15 @@ fs.writeFileSync(path.join(value('--output-dir'),'export.json'),JSON.stringify({
 const seen={args,env:process.env,cwd:process.cwd(),prompt:fs.readFileSync(value('--prompt-file'),'utf8')};
 console.log(JSON.stringify([{type:'message',role:'assistant',content:[{type:'text',text:JSON.stringify(seen)}]}]));
 `;
-async function fixture(t,env={}){
+const server=fileURLToPath(new URL('../src/vibe-tool.mjs',import.meta.url));
+async function fixture(t,env={},{linked=false}={}){
   const root=await mkdtemp(join(tmpdir(),'vibe-tool-unit-'));
-  const work=join(root,'work'),binary=join(root,'bin','vibe');
+  const work=join(root,'work'),binary=join(root,'bin','vibe'),link=join(root,'linked-server.mjs');
   await mkdir(join(work,'sub'),{recursive:true});await mkdir(join(root,'bin'));
   await writeFile(binary,fake);await chmod(binary,0o755);
-  await symlink(root,join(work,'escape'));
+  await symlink(root,join(work,'escape'));await symlink(server,link);
   const client=new Client({name:'vibe-tool-unit',version:'0'});
-  await client.connect(new StdioClientTransport({command:process.execPath,args:[fileURLToPath(new URL('../src/vibe-tool.mjs',import.meta.url))],cwd:work,
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[linked?link:server],cwd:work,
     env:{PATH:process.env.PATH,HOME:root,VIBE_BINARY:binary,MISTRAL_API_KEY:'provider-key',SERVER_ONLY_TOKEN:'must-not-reach-vibe',GH_TOKEN:'must-not-reach-vibe',...env}}));
   t.after(async()=>{await client.close();await rm(root,{recursive:true,force:true})});
   const starts=async()=>(await readFile(join(root,'bin','starts.log'),'utf8').catch(()=>'')).split('\n').filter(Boolean).length;
@@ -38,6 +39,11 @@ test('offers one tool with read and edit access only',async t=>{
   assert.deepEqual(tools.map(tool=>tool.name),['vibe']);
   assert.deepEqual(tools[0].inputSchema.required,['prompt']);
   assert.deepEqual(tools[0].inputSchema.properties.access.enum,['read','edit']);
+});
+
+test('serves the tool when started through a symlink',async t=>{
+  const {client}=await fixture(t,{},{linked:true});
+  assert.deepEqual((await client.listTools()).tools.map(tool=>tool.name),['vibe']);
 });
 
 test('starts Vibe with only its own variables, the allowed tools and the configured limits',async t=>{
