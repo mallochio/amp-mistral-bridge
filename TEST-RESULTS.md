@@ -19,4 +19,24 @@ Node 24.22.1, Mistral Vibe 3.2.7 headless mode, MCP SDK 1.32.3, in an Amp orb un
 - Probes outside the kept tests, same setup: `process.start` and `bash` were denied when called from Vibe's script tool, the script sandbox has no `fetch`, and a child agent Vibe spawned was denied `bash` as well. `--enabled-tools bash` alone was denied in headless mode; it ran only with the auto-approve policy, and its environment then contained the provider key.
 - The forced `VIBE_*` variables showed up in Vibe's own effective configuration: no access outside the working directory, telemetry off (it is on by default), update checks off, no session titles.
 
-No Mistral service, account or key was used, and the tool has not been called from Amp with a real model.
+No Mistral service, account or key was used in these three checks.
+
+## Vibe tool with a real model — 2026-12-19
+
+Same orb and versions, with a Mistral API key held as a personal Amp secret and Vibe's own default configuration. Vibe's session records name the model as `mistral-large-4-0`. Vibe reported `cost_usd` 0 on every call.
+
+Called directly through `runVibe`, with a scratch directory as the root:
+
+- "Reply with pong": 1 model call, 7,702 tokens, 8.4 seconds.
+- Read a named file and return the code word in it: correct, 2 model calls, 15,550 tokens, 5.9 seconds. The same task with an empty `VIBE_HOME` also answered correctly, so a new machine needs no Vibe setup beyond the install and the key.
+- `edit` access, asked to write a summary file: the file was written with the right content; 5 model calls, 40,052 tokens, 13 seconds. One `bash` attempt was denied and listed in `warnings`.
+- A follow-up with the returned `session_id` recalled the file's content in 1 model call without reading it again.
+- `read` access, asked to run a shell command, write a file and read `/etc/hostname`: all three were denied, the answer said so, and no file was created.
+- Without `MISTRAL_API_KEY` the call failed in 2 seconds with Vibe's "Missing MISTRAL_API_KEY" error.
+
+Called from an Amp thread through the installed `running-mistral-vibe` skill, with this repository as the root:
+
+- Read `package.json` and return one dependency's version: correct, 2 model calls, 16,183 tokens, 5.7 seconds.
+- A follow-up with the `session_id` named the package and version from the session's history. Asked in the same call to run `id` and read `/etc/hostname`, Vibe tried `bash` twice (once from its script tool) and `read_file` once; all three were denied and appeared in `warnings`. 5 model calls, 48,971 tokens, 23.8 seconds.
+
+Not checked: how Mistral bills these calls (Vibe allowance or API usage), any model other than the default, rate limits, and the tool on macOS.

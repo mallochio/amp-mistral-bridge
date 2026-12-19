@@ -46,7 +46,7 @@ export function describe(cfg){
   return {
     name:'vibe',
     description:'Ask Mistral Vibe, a separate coding agent that runs Mistral\'s models, to do one task in a directory of this workspace. '+
-      'Call it when the user asks for Vibe or a Mistral model, or wants a second opinion from a different model. '+
+      'Call it when the user asks for Vibe or a Mistral model by name, including for a second opinion or a review from it. '+
       'Vibe knows nothing about this conversation: put the whole task, the paths of the files it needs and what it should return in `prompt`. '+
       'Returns Vibe\'s final answer as `text`, a `session_id` for follow-up calls, token usage, and an `outcome` that is `finished` unless a limit ended the run early, such as `turn_limit` or `price_limit`.',
     inputSchema:{type:'object',required:['prompt'],additionalProperties:false,properties:{
