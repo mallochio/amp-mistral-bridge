@@ -12,7 +12,7 @@ const listen=async s=>{s.listen(0,'127.0.0.1');await once(s,'listening');return 
 test('real Vibe ACP: discover models, stream text, park MCP tool and resume', {timeout:120000},async()=>{
   const home=await mkdtemp(join(tmpdir(),'vibe-real-test-'));
   const guards=[['bash',{command:'printf TEST_EXECUTION_MARKER_91f'}],['read_file',{path:join(home,'marker')}],['write_file',{path:'blocked.txt',content:'unexpected'}]];
-  let mode='text',requests=[],toolStage=0,guardStage=0,discoveryRetries=0;
+  let mode='text',requests=[],toolStage=0,guardStage=0;
   const stub=http.createServer(async(req,res)=>{
     if(req.method==='GET'&&['/v1/connectors/bootstrap','/v1/model-catalog'].includes(req.url.split('?')[0])){res.writeHead(404);return res.end()}
     if(req.method==='GET'&&req.url==='/v1/models'){res.setHeader('content-type','application/json');return res.end(JSON.stringify({object:'list',data:[{id:'local-test',object:'model'}]}))}
@@ -32,16 +32,11 @@ test('real Vibe ACP: discover models, stream text, park MCP tool and resume', {t
     }else if(mode==='tool'&&toolStage<3){
       const results=b.messages.filter(m=>m.role==='tool');
       const result=results.at(-1)?.content??'';
-      // Vibe publishes MCP functions asynchronously. Only retry discovery, never execution.
-      if(toolStage===1&&result.includes('No matching tool functions')&&discoveryRetries===0){
-        discoveryRetries++;
-        toolStage=0;
-      }
       let fn,args;
       if(toolStage===0){fn='search_tool_functions';args={mode:'best_match',query:'mock_lookup'};}
       else if(toolStage===1){
         const exact=result.match(/mcp_pi_\d+\.pi__mock_lookup/)?.[0];
-        if(!exact){res.writeHead(400);return res.end('Missing discovery result')}
+        if(!exact){res.writeHead(400);return res.end('Missing discovery result: '+result)}
         fn='search_tool_functions';args={mode:'details',functions:[exact]};
       }else{
         const path=result.match(/tools\.mcp_pi_\d+\.pi__mock_lookup/)?.[0];
@@ -143,7 +138,7 @@ max_output_tokens = 1024
     assert.equal(followup.choices[0].message.content,value);
     const history=JSON.stringify(requests.slice(start).find(r=>r.tools?.length).messages);
     for(const part of ['System fixture 712','Developer fixture 516','mock_lookup',value,'Tool result received.','Repeat that value.'])assert.ok(history.includes(part),part);
-    assert.deepEqual(requests.map(r=>r.max_tokens),[1,...Array(5+discoveryRetries).fill(387)]);
+    assert.deepEqual(requests.map(r=>r.max_tokens),[1,...Array(5).fill(387)]);
     mode='guard';
     await chat({model:'local-test',messages:[{role:'user',content:'Fixture: attempt harmless blocked shell command.'}]});
     const execution=requests.at(-1).messages.filter(m=>m.role==='tool');

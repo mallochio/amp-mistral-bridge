@@ -19,6 +19,8 @@ The Worker is only an authenticated transport. A normal inference request starts
 
 The upstream provider guide describes an unscoped namespace. Vibe 3.2.7 actually publishes per-session namespaces such as `mcp_pi_1`. The adapter adds a discovery instruction: use `search_tool_functions` (best_match, details) and then the exact discovered TypeScript path.
 
+The pinned upstream 0.5.0 release opens a new MCP scope empty and calls `session/new` before `setTools`; Vibe can cache that empty list. The adapter's compatibility shim publishes each turn's tools before the scope returns, using async-local context to separate concurrent turns. Revalidate and remove this shim when upgrading the pinned upstream dependency.
+
 ## Test locally (no account needed)
 
 Run the HTTP tests and Worker syntax check locally with Node 24 before pushing. GitHub Actions no longer runs them on pushes or pull requests.

@@ -1,5 +1,6 @@
 import { registerMistralProvider, BRIDGE_API, BRIDGE_BASE_URL } from '@anierbeck/pi-mistral-bridge';
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -61,6 +62,19 @@ function transcript(messages, tools, model) {
     return {role:'toolResult',toolCallId:m.tool_call_id,toolName:name,content:blocks(m.content),isError:false,timestamp:timestamp()};
   })];
 }
+export function publishToolsBeforeSession(provider) {
+  const turnTools=new AsyncLocalStorage();
+  const runTurn=provider.runTurn.bind(provider);
+  provider.runTurn=args=>turnTools.run(args.tools??[],()=>runTurn(args));
+  const openScope=provider.bridge.openScope.bind(provider.bridge);
+  provider.bridge.openScope=async()=>{
+    const scope=await openScope();
+    const tools=turnTools.getStore()??[];
+    scope.setTools(tools.map(({name,description,parameters})=>({name,description,parameters})));
+    return scope;
+  };
+}
+
 async function createProvider(limit) {
   const dir=await mkdtemp(join(tmpdir(),'puck-vibe-'));
   let config;
@@ -91,6 +105,11 @@ async function createProvider(limit) {
   try {
     const models=await config.refreshModels({allowNetwork:true,stored:{models:[]},publish:async()=>false});
     if (!models.length) throw fail(503,'Vibe ACP did not advertise any models. Check its configuration and sign-in.');
+    await provider.ensureResources();
+    // Upstream 0.5.0 opens an empty scope, then starts the ACP session before setTools.
+    // Vibe 3.2.7 can list tools during session/new and cache that empty catalog.
+    // Publish this turn's tools before openScope returns; async context keeps concurrent turns separate.
+    publishToolsBeforeSession(provider);
     return {provider,models:models.map(m=>({...m,provider:'mistral-bridge',api:BRIDGE_API,baseUrl:BRIDGE_BASE_URL})),close};
   } catch(e) { await close(); throw e; }
 }
