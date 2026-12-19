@@ -23,6 +23,17 @@ The upstream provider guide describes an unscoped namespace. Vibe 3.2.7 actually
 
 `src/vibe-tool.mjs` is a second, simpler way to reach Vibe from Amp: a local MCP server with one tool, `vibe`, that runs a single task in Vibe's headless mode (`vibe --prompt-file ... --output json`) on the machine or orb the thread already uses. Amp's own model stays in charge and delegates a task to Vibe, so nothing needs a public address, a relay token or a container. It does not make Vibe the model of a Puck conversation; only the hosted adapter below does that.
 
+The simplest way to use it is the Amp skill `running-mistral-vibe`. Its source is `skill/SKILL.md`, and `npm run build:skill` writes the installable skill to `dist/running-mistral-vibe/`: the instructions plus the server bundled into one file with esbuild, so the machine that runs it needs Node and Vibe but no checkout and no `npm install`.
+
+```sh
+npm ci --ignore-scripts && npm run build:skill
+amp skill add dist/running-mistral-vibe --global   # this machine only
+```
+
+To have it in every thread, including new orbs, copy `dist/running-mistral-vibe/` into the personal skills repository (`amp clone user-skills`) and push. Amp starts the server when it discovers the skill and shows the `vibe` tool once the skill is loaded. The server reads `MISTRAL_API_KEY` from the thread's environment: a personal Amp secret of that name in orbs, or the shell that started Amp on a local machine. Vibe itself is installed with `uv tool install mistral-vibe==3.2.7`; the skill tells the agent to do that when the first call reports it missing.
+
+To run the server from a checkout instead, run `npm ci --omit=dev --ignore-scripts` and add it to Amp's settings:
+
 ```json
 "amp.mcpServers": {
   "vibe": {
@@ -33,16 +44,16 @@ The upstream provider guide describes an unscoped namespace. Vibe 3.2.7 actually
 }
 ```
 
-Install Vibe first (`uv tool install mistral-vibe==3.2.7`) and run `npm ci --omit=dev --ignore-scripts` in this repository. The tool takes `prompt`, `access` (`read` or `edit`), `workdir`, `session_id` to continue an earlier call, and `max_turns`. It returns Vibe's final text, the session ID, token usage, Vibe's own cost figure, and an `outcome` that names the limit when one ended the run (`turn_limit`, `price_limit`, `token_limit`).
+The tool takes `prompt`, `access` (`read` or `edit`), `workdir`, `session_id` to continue an earlier call, and `max_turns`. It returns Vibe's final text, the session ID, token usage, Vibe's own cost figure, and an `outcome` that names the limit when one ended the run (`turn_limit`, `price_limit`, `token_limit`).
 
 What the server enforces on every run:
 
 - Vibe gets an explicit tool allowlist: `read_file` for `read`, plus `write_file` and `edit` for `edit`. Headless Vibe denies every other tool call, including `bash`, background processes, and calls made from its script tool or by child agents it starts. There is no shell access: Vibe runs `bash` only under full auto-approval, and that shell's environment holds the provider key. So Vibe cannot list or search files; the caller names them.
 - The working directory must be inside the server's root (`VIBE_TOOL_ROOT`, default the directory the server starts in), and Vibe is refused access outside it.
 - Vibe starts with a short list of environment variables (`PATH`, `HOME`, `VIBE_HOME`, locale, `TMPDIR`, `MISTRAL_API_KEY`, and any named in `VIBE_TOOL_PASS_ENV`), so other tokens in the server's environment do not reach it. Telemetry, update checks, session titles and auto-approval are switched off whatever the user's Vibe configuration says.
-- Limits per call: `VIBE_TOOL_MAX_TURNS` (12 model calls), `VIBE_TOOL_MAX_TOKENS` (200,000), `VIBE_TOOL_TIME_LIMIT` (300 seconds) and `VIBE_TOOL_MAX_PRICE` (0 dollars). Vibe prices calls from the model's list price, so with the default of 0 a model that has a price gets one call and then stops with `price_limit`. Whether Vibe reports a cost for calls that a Mistral plan's allowance covers has not been tested; if it does, set `VIBE_TOOL_MAX_PRICE` to a per-call ceiling. None of these is a billing cap: only the Mistral account's own settings decide what can be charged.
+- Limits per call: `VIBE_TOOL_MAX_TURNS` (12 model calls), `VIBE_TOOL_MAX_TOKENS` (200,000), `VIBE_TOOL_TIME_LIMIT` (300 seconds) and `VIBE_TOOL_MAX_PRICE` (0 dollars). Vibe prices calls from the model's list price, so with the default of 0 a model that has a price gets one call and then stops with `price_limit`. With the one Mistral API key tested, Vibe reported a cost of 0 for every call to `mistral-large-4-0`, so the default did not stop any run; if a key makes Vibe report a cost, set `VIBE_TOOL_MAX_PRICE` to a per-call ceiling. A reported cost of 0 is Vibe's own figure, not a bill: whether Mistral counts these calls against a Vibe allowance or as API usage was not checked. None of these limits is a billing cap: only the Mistral account's own settings decide what can be charged.
 
-Files Vibe reads go to the configured model provider. This has run only against a scripted local endpoint, never against Mistral.
+Files Vibe reads go to the configured model provider. The tool has run against Mistral from an Amp orb, both directly and through the skill; `TEST-RESULTS.md` lists what was checked.
 
 ## Test locally (no account needed)
 

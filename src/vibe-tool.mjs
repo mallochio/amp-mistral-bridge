@@ -6,9 +6,11 @@ import {CallToolRequestSchema,ListToolsRequestSchema} from '@modelcontextprotoco
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
+import {realpathSync} from 'node:fs';
 import {mkdir,mkdtemp,readFile,realpath,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve,sep} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import pkg from '../package.json' with {type:'json'};
 
 // Headless Vibe runs the tools named here without asking and denies every other tool call. There is no shell level:
@@ -44,7 +46,7 @@ export function describe(cfg){
   return {
     name:'vibe',
     description:'Ask Mistral Vibe, a separate coding agent that runs Mistral\'s models, to do one task in a directory of this workspace. '+
-      'Call it when the user asks for Vibe or a Mistral model, or wants a second opinion from a different model. '+
+      'Call it when the user asks for Vibe or a Mistral model by name, including for a second opinion or a review from it. '+
       'Vibe knows nothing about this conversation: put the whole task, the paths of the files it needs and what it should return in `prompt`. '+
       'Returns Vibe\'s final answer as `text`, a `session_id` for follow-up calls, token usage, and an `outcome` that is `finished` unless a limit ended the run early, such as `turn_limit` or `price_limit`.',
     inputSchema:{type:'object',required:['prompt'],additionalProperties:false,properties:{
@@ -129,6 +131,7 @@ export function createVibeServer(env=process.env){
   return server;
 }
 
-if(process.argv[1]&&import.meta.url===new URL('file:'+process.argv[1]).href){
+// Node gives the entry module its real path, so compare against that: the server may be started through a symlink.
+if(process.argv[1]&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){
   await createVibeServer().connect(new StdioServerTransport());
 }
