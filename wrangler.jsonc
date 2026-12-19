@@ -2,6 +2,7 @@
   "name": "amp-mistral-bridge",
   "main": "./worker.mjs",
   "compatibility_date": "2026-12-18",
+  "limits": { "cpu_ms": 100 },
   "vars": { "ENABLE_VIBE_ADAPTER": "false" },
   "containers": [
     {
