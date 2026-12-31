@@ -21,8 +21,6 @@ export default {
     if (!claims) return json(401, 'Unauthorized.');
     if (!route) return json(404, 'Not found.');
     const headers = { 'content-type': request.headers.get('content-type') ?? 'application/json' };
-    const thread = claims.thread_id ?? request.headers.get('x-amp-thread-id');
-    if (thread) headers['x-amp-thread-id'] = thread;
     return env.VIBE.getByName('main').fetch(new Request(`http://container${pathname}`, { method: request.method, headers, body: request.body }));
   },
 };
@@ -127,7 +125,11 @@ export class VibeContainer extends DurableObject {
   // Cold start only, so a version change never interrupts a request. A candidate must pass the guard and list
   // models (no inference) before it is approved; if it fails, the last approved version starts instead.
   async ensureRunning() {
-    if (this.ctx.container.running) return;
+    const c = this.ctx.container;
+    // After a deploy, swap in the new image at the first moment no request is running on the old one.
+    const info = c.running && !this.inflight ? await c.inspect() : null;
+    if (info?.image && info.image !== c.images.base) await c.destroy('new image');
+    if (c.running) return;
     await this.closeRun();
     const v = await this.ctx.storage.get(['approved', 'candidate', 'rejected']);
     const pinned = this.env.VIBE_PIN || null;
@@ -159,11 +161,18 @@ export class VibeContainer extends DurableObject {
     } catch {
       return json(503, 'Vibe is unavailable: its subscription sign-in or start failed.');
     }
+    this.inflight = (this.inflight ?? 0) + 1;
     const run = await this.ctx.storage.get('run');
-    const response = await this.ctx.container.getTcpPort(8080).fetch(new Request(request, {
-      headers: { ...Object.fromEntries(request.headers), authorization: `Bearer ${run.token}` },
-    }));
-    const touch = () => this.ctx.storage.put('run', { ...run, last: Date.now() });
+    let response;
+    try {
+      response = await this.ctx.container.getTcpPort(8080).fetch(new Request(request, {
+        headers: { ...Object.fromEntries(request.headers), authorization: `Bearer ${run.token}` },
+      }));
+    } catch (e) {
+      this.inflight--;
+      throw e;
+    }
+    const touch = () => { this.inflight--; return this.ctx.storage.put('run', { ...run, last: Date.now() }); };
     const { readable, writable } = new TransformStream({ flush: touch });
     this.ctx.waitUntil(response.body?.pipeTo(writable).catch(touch) ?? touch());
     return new Response(response.body ? readable : null, response);

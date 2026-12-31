@@ -61,7 +61,7 @@ export function createServer({ adapter = new Adapter(), token = process.env.BRID
       const emit = (choices, usage) => res.write('data: ' + JSON.stringify({ ...base, object: 'chat.completion.chunk', choices, usage }) + '\n\n');
       const writeChunk = (delta, finish_reason = null) => emit([{ index: 0, delta, finish_reason }], includeUsage ? null : undefined);
       let started = false, final, sent = '';
-      for await (const e of adapter.complete(input, ac.signal, req.headers['x-amp-thread-id'])) {
+      for await (const e of adapter.complete(input, ac.signal)) {
         if (input.stream && !started) {
           res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' });
           writeChunk({ role: 'assistant' }); started = true;

@@ -8,10 +8,11 @@ import http from 'node:http';
 
 export const fail = (status, message) => Object.assign(new Error(message), { status });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const stable = x => JSON.stringify(x, (_, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
 const truncate = (text, max) => text.length <= max ? text : text.slice(0, max) + '\n… [truncated]';
-const PENDING_MS = 3600000;
 const MAX_TURNS = 32;
+// Turns that share the warm Vibe process at once; more wait for a slot. Two fit the 640 MiB container.
+const MAX_ACTIVE = 2;
+const QUEUE_MS = 170000;
 
 function text(content) {
   if (typeof content === 'string') return content;
@@ -37,21 +38,30 @@ function definitions(tools = []) {
   if (new Set(result.map(t => t.name)).size !== result.length) throw fail(400, 'Duplicate tool names.');
   return result;
 }
-function renderPrompt(messages) {
-  const parts = [];
+function renderPrompt(messages, tools) {
+  const calls = new Map(), parts = [];
+  const args = a => typeof a === 'string' ? a : JSON.stringify(a);
   for (const m of messages) {
-    if (m.role === 'system' || m.role === 'developer') parts.push(`[${m.role}]\n${m.content}`);
-    else if (m.role === 'user') parts.push(`[user]\n${m.content}`);
+    if (m.role === 'system' || m.role === 'developer' || m.role === 'user') parts.push(`[${m.role}]\n${m.content}`);
     else if (m.role === 'assistant') {
       let block = `[assistant]\n${m.content}`;
-      for (const c of m.tool_calls ?? []) block += `\n--- past tool call ${c.function.name} ---\n${typeof c.function.arguments === 'string' ? c.function.arguments : JSON.stringify(c.function.arguments)}\n--- end past tool call ---`;
+      for (const c of m.tool_calls ?? []) {
+        calls.set(c.id, c.function);
+        block += `\n--- you called ${c.function.name} ${truncate(args(c.function.arguments), 2000)} ---`;
+      }
       parts.push(block);
-    } else if (m.role === 'tool') parts.push(`--- past tool result ${m.tool_call_id} ---\n${truncate(m.content, 2000)}\n--- end past tool result ---`);
+    } else if (m.role === 'tool') {
+      const c = calls.get(m.tool_call_id);
+      parts.push(`--- result of your ${c ? `${c.name} ${truncate(args(c.arguments), 300)}` : 'earlier'} call (already done) ---\n${truncate(m.content, 20000)}\n--- end result ---`);
+    }
   }
-  const guidance = 'For external client tools, discover the exact scoped function using search_tool_functions (best_match, then details). Use the discovered fully qualified function in run_typescript, not guessed MCP namespaces. Return control for client tool execution; never use local filesystem, shell, credentials, or network tools. A past tool result below is the finished result of that call: use it to answer, and never call a tool again for a result you already have.';
-  const body = `${guidance}\n\n${parts.join('\n\n')}`;
+  const names = tools.map(t => t.name).join(', ') || 'none';
+  const guidance = `You are the model behind a client application. The client's tools are the user's own tools, run by the client with the user's permission: ${names}. Use them whenever the task needs them, including reading files and running shell commands. Find each one with search_tool_functions (best_match, then details) and call that discovered function in run_typescript. Vibe's own file_system functions (read_file, write_file, edit, bash) are switched off here and always refused, so never call them and never tell the user a tool is blocked or denied unless a client tool result says so.`;
+  const ending = 'Continue the conversation above. Every result shown above is a finished call: never repeat it. If the results answer the request, reply to the user now without calling any tool.';
   const max = 200000;
-  return body.length <= max ? body : `[... earlier transcript truncated ...]\n\n${body.slice(body.length - max + 36)}`;
+  const transcript = parts.join('\n\n');
+  const body = transcript.length <= max ? transcript : `[... earlier transcript truncated ...]\n\n${transcript.slice(transcript.length - max)}`;
+  return `${guidance}\n\n${body}\n\n${ending}`;
 }
 
 class Usage {
@@ -115,7 +125,7 @@ function startAcp(dir) {
   child.stdin.on('error', () => {});
   let buf = '', next = 1, alive = true;
   const pending = new Map();
-  const acp = { onNotification: null, alive: () => alive, kill: () => { try { child.kill('SIGTERM'); } catch {} } };
+  const acp = { listeners: new Map(), alive: () => alive, kill: () => { try { child.kill('SIGTERM'); } catch {} } };
   const send = msg => { if (alive) try { child.stdin.write(JSON.stringify(msg) + '\n'); } catch {} };
   const stop = () => {
     if (!alive) return;
@@ -147,7 +157,7 @@ function startAcp(dir) {
         const p = pending.get(msg.id); if (!p) continue;
         pending.delete(msg.id); clearTimeout(p.timer);
         if (msg.error) p.reject(fail(502, 'Vibe ACP request failed.')); else p.resolve(msg.result);
-      } else if (msg.method) acp.onNotification?.(msg.method, msg.params);
+      } else if (msg.method) acp.listeners.get(msg.params?.sessionId)?.(msg.method, msg.params);
     }
   });
   acp.request = (method, params, timeoutMs = 30000) => new Promise((resolve, reject) => {
@@ -163,8 +173,8 @@ function startAcp(dir) {
 }
 
 export class Adapter {
-  pending = new Map();
-  busy = false;
+  active = 0;
+  waiting = [];
   seq = 0;
   turns = 0;
   // Vibe's guard writes the models this subscription offers, with Vibe's own limits, before ACP starts.
@@ -195,8 +205,6 @@ export class Adapter {
   async close() {
     this.process?.kill();
     this.process = null;
-    for (const p of this.pending.values()) clearTimeout(p.timer);
-    this.pending.clear();
     if (this.dir) await rm(this.dir, { recursive: true, force: true }).catch(() => {});
     this.dir = null;
   }
@@ -211,7 +219,13 @@ export class Adapter {
     const limits = id => Object.fromEntries(Object.entries(this.limits.get(id)).filter(([, v]) => v != null));
     return offered.map(id => ({ id, object: 'model', owned_by: 'mistral-vibe', supports_tools: true, ...limits(id) }));
   }
-  async *complete(body, signal, threadId) {
+  release() {
+    this.active--;
+    const next = this.waiting.shift();
+    if (next) { clearTimeout(next.timer); next.resolve(); }
+    else if (this.active === 0 && this.turns >= MAX_TURNS) { this.process?.kill(); this.process = null; this.turns = 0; }
+  }
+  async *complete(body, signal) {
     if (!body || !Array.isArray(body.messages) || !body.messages.length || typeof body.model !== 'string') throw fail(400, 'model and messages required.');
     if (body.max_tokens != null && body.max_completion_tokens != null) throw fail(400, 'Specify only one output limit.');
     const requested = body.max_completion_tokens ?? body.max_tokens;
@@ -219,52 +233,39 @@ export class Adapter {
     const messages = body.messages.map(normalizeMessage);
     const tools = definitions(body.tools);
     const last = messages.at(-1);
-    if ((tools.length || last.role === 'tool') && !threadId?.trim()) throw fail(400, 'Tool requests require x-amp-thread-id.');
-    let limit;
-    if (last.role === 'tool') {
-      const parked = this.pending.get(last.tool_call_id);
-      if (!parked || threadId !== parked.threadId) throw fail(409, 'Tool continuation unavailable for this thread. Do not automatically replay tools.');
-      const suffix = messages.slice(parked.prefix.length);
-      if (body.model !== parked.model || (requested != null && requested !== parked.limit) ||
-          stable(tools) !== stable(parked.tools) || stable(messages.slice(0, parked.prefix.length)) !== stable(parked.prefix) ||
-          suffix.length !== parked.calls.size || suffix.some(m => m.role !== 'tool' || !parked.calls.has(m.tool_call_id)) ||
-          new Set(suffix.map(m => m.tool_call_id)).size !== suffix.length) {
-        throw fail(409, 'Tool continuation did not match the parked ACP turn.');
-      }
-      if (this.busy) throw fail(429, 'Container busy; retry later.');
-      clearTimeout(parked.timer);
-      for (const id of parked.calls.keys()) this.pending.delete(id);
-      limit = parked.limit;
-    } else {
-      if (last.role !== 'user') throw fail(400, 'Last message must be user or tool.');
-      if (this.busy) throw fail(429, 'Container busy; retry later.');
-      if (!this.limits.size) await this.acp();
-      const limits = this.limits.get(body.model);
-      if (!limits) throw fail(404, 'Model not offered by this Vibe subscription.');
-      limit = requested ?? limits.max_output_tokens;
-      if (limit != null && limit > (limits.max_output_tokens ?? limits.max_input_tokens)) throw fail(400, 'Output limit exceeds the model maximum.');
-    }
-    if (signal?.aborted) throw fail(499, 'Request aborted.');
-    this.busy = true;
+    // Amp keeps its own tool call IDs, so a continuation is rebuilt from the history it sends; no tool runs here.
+    if (last.role !== 'user' && last.role !== 'tool') throw fail(400, 'Last message must be user or tool.');
+    if (!this.limits.size) await this.acp();
+    const limits = this.limits.get(body.model);
+    if (!limits) throw fail(404, 'Model not offered by this Vibe subscription.');
+    const limit = requested ?? limits.max_output_tokens;
+    if (limit != null && limit > (limits.max_output_tokens ?? limits.max_input_tokens)) throw fail(400, 'Output limit exceeds the model maximum.');
+    if (this.active >= MAX_ACTIVE) await new Promise((resolve, reject) => {
+      const entry = { resolve, timer: setTimeout(() => { this.waiting.splice(this.waiting.indexOf(entry), 1); reject(fail(429, 'Container busy; retry later.')); }, QUEUE_MS) };
+      this.waiting.push(entry);
+    });
+    this.active++;
+    if (signal?.aborted) { this.release(); throw fail(499, 'Request aborted.'); }
     let acp;
-    try { acp = await this.acp(); } catch (e) { this.busy = false; throw e; }
+    try { acp = await this.acp(); } catch (e) { this.release(); throw e; }
     const label = ++this.seq;
     const calls = [], events = [];
     let promptResult = null, promptError = null, wakeResolve = null;
     const wake = () => { if (wakeResolve) { const resolve = wakeResolve; wakeResolve = null; resolve(); } };
     const wait = () => new Promise(resolve => { wakeResolve = resolve; });
     const usage = new Usage();
-    let sessionId = null, scope = null, closed = false;
+    let sessionId = null, scope = null, closed = false, cwd = null;
     const end = async (cancel, endedCalls = []) => {
       if (closed) return;
       closed = true;
-      acp.onNotification = null;
+      if (sessionId) acp.listeners.delete(sessionId);
       if (sessionId && acp.alive()) {
         if (cancel) acp.notify('session/cancel', { sessionId });
         try { await acp.request('session/close', { sessionId }, 2000); } catch { acp.kill(); }
       }
       for (const call of endedCalls) call.resolve({ content: [{ type: 'text', text: 'Tool call handed to the client.' }], isError: true });
       if (scope) await scope.close().catch(() => {});
+      if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => {});
     };
     const onAbort = () => { promptError = fail(499, 'Request aborted.'); wake(); };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -278,21 +279,22 @@ export class Adapter {
         }));
       }
       const mcpServers = scope ? [{ type: 'http', name: `pi_${label}`, url: scope.url, headers: [{ name: 'Authorization', value: `Bearer ${scope.token}` }] }] : [];
-      const response = await acp.request('session/new', { cwd: this.dir, mcpServers }, 60000);
+      cwd = await mkdtemp(join(tmpdir(), 'amp-vibe-turn-'));
+      const response = await acp.request('session/new', { cwd, mcpServers }, 60000);
       sessionId = response.sessionId;
       const option = (response.configOptions ?? []).find(o => o.id === 'model');
       const current = option?.currentValue ?? option?.current_value;
       if (current !== body.model) await acp.request('session/set_config_option', { sessionId, configId: 'model', value: body.model }, 10000);
       if (limit != null) await acp.request('session/set_config_option', { sessionId, configId: 'max_tokens', value: String(limit) }, 10000);
-      acp.onNotification = (method, params) => {
-        if (method !== 'session/update' || params?.sessionId !== sessionId) return;
+      acp.listeners.set(sessionId, (method, params) => {
+        if (method !== 'session/update') return;
         const update = params.update;
         if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' && typeof update.content.text === 'string') {
           events.push(update.content.text);
           wake();
         } else if (update?.sessionUpdate === 'usage_update') usage.observe(update);
-      };
-      acp.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: renderPrompt(messages) }] }, 180000).then(
+      });
+      acp.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: renderPrompt(messages, tools) }] }, 180000).then(
         result => { promptResult = result; wake(); },
         error => { promptError = error; wake(); },
       );
@@ -309,11 +311,6 @@ export class Adapter {
           if (events.length) continue;
           const batch = calls.splice(0);
           const toolCalls = batch.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args) } }));
-          const prefix = [...messages, normalizeMessage({ role: 'assistant', content: content || null, tool_calls: toolCalls })];
-          const parked = { threadId, model: body.model, limit, tools, prefix, calls: new Map(batch.map(call => [call.id, true])) };
-          parked.timer = setTimeout(() => { for (const id of parked.calls.keys()) this.pending.delete(id); }, PENDING_MS);
-          parked.timer.unref?.();
-          for (const id of parked.calls.keys()) this.pending.set(id, parked);
           await end(true, batch);
           yield { type: 'final', message: { role: 'assistant', content: content || null, tool_calls: toolCalls }, finish: 'tool_calls', usage: usage.finish(null) };
           return;
@@ -328,9 +325,9 @@ export class Adapter {
       }
     } finally {
       signal?.removeEventListener('abort', onAbort);
-      this.busy = false;
       await end(false, calls);
-      if (++this.turns >= MAX_TURNS) { this.process?.kill(); this.process = null; this.turns = 0; }
+      this.turns++;
+      this.release();
     }
   }
 }
