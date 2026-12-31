@@ -1,147 +1,171 @@
 import { DurableObject, WorkerEntrypoint } from 'cloudflare:workers';
-const idleMs=120000;
-// Reserve startup, the adapter's full request deadline and the idle tail.
-const leaseMs=30000+180000+idleMs;
-const runtimeMs=20*3600000;
-const requestLimit=10000;
-const pilotLimit=8;
-const error=(status,message)=>Response.json({error:{message,type:'adapter_error'}},{status});
-const equal=(a,b)=>{
-  const x=new TextEncoder().encode(a??''),y=new TextEncoder().encode(b??'');
-  if(x.length!==y.length)return false;
-  return crypto.subtle.timingSafeEqual(x,y);
-};
+import { verifyAmpToken } from './auth.mjs';
+
+const IDLE_MS = 10 * 60_000;
+const READY_MS = 240_000;
+// Vibe's sign-in, refresh, model catalog and inference hosts, and PyPI for Vibe updates. Everything else is refused.
+const EGRESS = ['api.mistral.ai', 'auth.mistral.ai', 'chat.mistral.ai', 'console.mistral.ai', 'pypi.org', 'files.pythonhosted.org'];
+const STATE_HOST = 'state.vibe.internal';
+// A small instance is enough: Vibe measured 233-449 MB; CPU is billed only while busy.
+const INSTANCE = { vcpu: 0.5, memoryMib: 640, diskMb: 2000 };
+
+const json = (status, message) => Response.json({ error: { message, type: 'gateway_error', code: status } }, { status });
+const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const unb64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+
 export default {
-  async fetch(request,env){
-    const path=new URL(request.url).pathname;
-    if(path==='/health'&&request.method==='GET')return Response.json({status:'ok',enabled:env.ENABLE_VIBE_ADAPTER==='true'});
-    const admin=path.startsWith('/admin/');
-    if(admin&&[env.GATEWAY_TOKEN,env.CONTAINER_TOKEN,env.MISTRAL_API_KEY].includes(env.ADMIN_TOKEN))return error(503,'Distinct admin secret required.');
-    const token=admin?env.ADMIN_TOKEN:env.GATEWAY_TOKEN;
-    if(!token||!equal(request.headers.get('authorization'),'Bearer '+token))return error(401,'Unauthorized.');
-    try{
-      const bridge=env.VIBE.getByName('private-single-user');
-      if(admin){
-        if(path==='/admin/usage'&&request.method==='GET')return bridge.fetch(new Request(request.url));
-        if(['/admin/stop','/admin/resume'].includes(path)&&request.method==='POST')return bridge.fetch(new Request(request.url,{method:'POST'}));
-        return error(404,'Not found.');
-      }
-      if(env.ENABLE_VIBE_ADAPTER!=='true')return error(403,'Adapter disabled.');
-      if(!env.MISTRAL_API_KEY||!env.CONTAINER_TOKEN||!env.ADMIN_TOKEN||new Set([env.ADMIN_TOKEN,token,env.CONTAINER_TOKEN,env.MISTRAL_API_KEY]).size!==4)return error(503,'Distinct bridge secrets required.');
-      if(!((path==='/v1/models'&&request.method==='GET')||(path==='/v1/chat/completions'&&request.method==='POST')))return error(404,'Not found.');
-      const headers=new Headers({authorization:'Bearer '+env.CONTAINER_TOKEN});
-      for(const key of ['content-type','x-amp-thread-id']){
-        if(request.headers.has(key))headers.set(key,request.headers.get(key));
-      }
-      return await bridge.fetch(new Request(request,{headers}));
-    }catch{return error(503,'Container unavailable. Check deployment logs.')}
-  }
+  async fetch(request, env) {
+    const { pathname, origin } = new URL(request.url);
+    const route = request.method === 'GET' && pathname === '/v1/models' || request.method === 'POST' && pathname === '/v1/chat/completions';
+    const claims = await verifyAmpToken(request.headers.get('authorization'), origin, env.AMP_SUBJECT);
+    if (!claims) return json(401, 'Unauthorized.');
+    if (!route) return json(404, 'Not found.');
+    const headers = { 'content-type': request.headers.get('content-type') ?? 'application/json' };
+    const thread = claims.thread_id ?? request.headers.get('x-amp-thread-id');
+    if (thread) headers['x-amp-thread-id'] = thread;
+    return env.VIBE.getByName('main').fetch(new Request(`http://container${pathname}`, { method: request.method, headers, body: request.body }));
+  },
 };
 
-// Only the intercept holds the live credential. Never follow provider redirects.
-export class MistralEgress extends WorkerEntrypoint {
-  async fetch(request){
-    const url=new URL(request.url);
-    if(this.env.ENABLE_VIBE_ADAPTER!=='true'||!this.env.MISTRAL_API_KEY||url.origin!=='https://api.mistral.ai')return error(403,'Outbound request denied.');
-    // Vibe treats absent catalogs as optional, but 403 as a provider access failure.
-    if(request.method==='GET'&&['/v1/connectors/bootstrap','/v1/model-catalog'].includes(url.pathname))return error(404,'Catalog unavailable.');
-    if(url.search||!((request.method==='GET'&&url.pathname==='/v1/models')||
-        (request.method==='POST'&&url.pathname==='/v1/chat/completions')))return error(403,'Outbound request denied.');
-    if(request.method==='POST'){
-      try{
-        if(!await this.env.VIBE.getByName('private-single-user').reserveInference())return error(429,'Pilot allowance unavailable.');
-      }catch{return error(503,'Cannot reserve inference.');}
-    }
-    const response=await fetch(url.origin+url.pathname,{
-      method:request.method,body:request.body,redirect:'manual',
-      headers:{authorization:'Bearer '+this.env.MISTRAL_API_KEY,'content-type':'application/json'}
-    });
-    if(response.status>=300&&response.status<400)return error(502,'Provider redirect denied.');
-    return response;
+export class Egress extends WorkerEntrypoint {
+  fetch(request) {
+    const host = new URL(request.url).hostname;
+    if (EGRESS.includes(host)) return fetch(request, { redirect: 'manual' });
+    console.log('Egress refused:', host);
+    return new Response('Forbidden', { status: 403 });
+  }
+}
+
+export class SignInSink extends WorkerEntrypoint {
+  async fetch(request) {
+    if (request.method !== 'PUT') return new Response(null, { status: 405 });
+    await this.env.VIBE.getByName('main').saveSignIn(await request.text());
+    return new Response(null, { status: 204 });
   }
 }
 
 export class VibeContainer extends DurableObject {
-  // Count provider attempts, including retries, before sending any request body.
-  async reserveInference(){
-    return this.ctx.blockConcurrencyWhile(async()=>{
-      const {storage}=this.ctx;
-      const state=await storage.get('budget');
-      if(!state||state.paused||!(state.until>Date.now())||!(state.attempts<pilotLimit))return false;
-      await storage.put('budget',{...state,attempts:state.attempts+1});
-      await storage.sync();
-      return true;
+  constructor(ctx, env) {
+    super(ctx, env);
+    if (ctx.container?.running) ctx.blockConcurrencyWhile(() => ctx.container.setInactivityTimeout(IDLE_MS));
+  }
+
+  async key() {
+    return crypto.subtle.importKey('raw', unb64(this.env.STATE_KEY), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  }
+  async saveSignIn(text) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await this.key(), new TextEncoder().encode(text));
+    await this.ctx.storage.put('signIn', { iv: b64(iv), data: b64(data) });
+  }
+  async signIn() {
+    // A new SEED_SIGN_IN secret (a fresh sign-in moved in) replaces the stored one once; Vibe's refreshes rotate it after that.
+    const seed = this.env.SEED_SIGN_IN;
+    const seedHash = seed && b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(seed)));
+    if (seed && seedHash !== await this.ctx.storage.get('seedHash')) {
+      await this.saveSignIn(new TextDecoder().decode(unb64(seed)));
+      await this.ctx.storage.put('seedHash', seedHash);
+      return seed;
+    }
+    const saved = await this.ctx.storage.get('signIn');
+    if (!saved) return '';
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(saved.iv) }, await this.key(), unb64(saved.data));
+    return b64(plain);
+  }
+
+  // Running hours this month: finished runs plus the current one, which ends IDLE_MS after its last request.
+  async hours(now = Date.now()) {
+    const month = new Date(now).toISOString().slice(0, 7);
+    const used = await this.ctx.storage.get(`ms:${month}`) ?? 0;
+    const run = await this.ctx.storage.get('run');
+    return { month, used, live: run && this.ctx.container.running ? now - run.start : 0 };
+  }
+  async closeRun() {
+    const run = await this.ctx.storage.get('run');
+    if (!run) return;
+    const month = new Date(run.start).toISOString().slice(0, 7);
+    const end = Math.min(Date.now(), run.last + IDLE_MS);
+    await this.ctx.storage.put(`ms:${month}`, (await this.ctx.storage.get(`ms:${month}`) ?? 0) + Math.max(0, end - run.start));
+    await this.ctx.storage.delete('run');
+  }
+
+  // Daily: a newer stable Vibe on PyPI becomes the candidate for the next cold start.
+  async checkForUpdate() {
+    const v = await this.ctx.storage.get(['approved', 'rejected', 'checked']);
+    if (Date.now() - (v.get('checked') ?? 0) < 86_400_000) return;
+    await this.ctx.storage.put('checked', Date.now());
+    const latest = (await (await fetch('https://pypi.org/pypi/mistral-vibe/json')).json()).info?.version;
+    if (latest && v.get('approved') && latest !== v.get('approved') && !(v.get('rejected') ?? []).includes(latest)) {
+      await this.ctx.storage.put('candidate', latest);
+    }
+  }
+
+  async start(version) {
+    const c = this.ctx.container;
+    await c.interceptOutboundHttp(STATE_HOST, this.ctx.exports.SignInSink);
+    await c.interceptAllOutboundHttp(this.ctx.exports.Egress);
+    await c.interceptOutboundHttps('*', this.ctx.exports.Egress);
+    const token = b64(crypto.getRandomValues(new Uint8Array(32)));
+    c.start({
+      image: c.images.base, instance: INSTANCE, enableInternet: false,
+      env: { BRIDGE_TOKEN: token, VIBE_STATE: await this.signIn(), STATE_URL: `http://${STATE_HOST}/`, ...(version ? { VIBE_VERSION: version } : {}) },
     });
-  }
-
-  async alarm(){
-    const state=await this.ctx.storage.get('budget');
-    if(state&&!state.paused&&state.until>Date.now())return this.ctx.storage.setAlarm(state.until);
-    if(this.ctx.container.running)await this.ctx.container.destroy();
-  }
-
-  async #admit(path){
-    const {storage,container:c}=this.ctx;
-    let state=await storage.get('budget');
-    const now=Date.now(), date=new Date(now);
-    const reset=Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,1);
-    if(!state||now>=state.reset){
-      if(c.running)await c.destroy();
-      state={reset,reserved:0,requests:0,until:0,paused:state?.paused??false,attempts:state?.attempts??0};
-    }
-    if(path.startsWith('/admin/')){
-      if(path==='/admin/stop'){
-        state.paused=true;
-        state.until=0;
-        await storage.put('budget',state);
-        if(c.running)await c.destroy();
-      }else if(path==='/admin/resume'){
-        state.paused=false;
-        await storage.put('budget',state);
-      }
-      return Response.json({...state,running:c.running,runtimeMs,requestLimit,pilotLimit},{headers:{'cache-control':'no-store'}});
-    }
-    if(state.paused)return error(403,'Bridge paused.');
-    // Overlapping requests pay only for the extension. Never refund a failed start.
-    const until=now+leaseMs;
-    const extra=until-Math.max(now,state.until);
-    if(reset!==state.reset||extra<0||until>reset||state.reserved+extra>runtimeMs||state.requests>=requestLimit)
-      return error(429,'Monthly bridge allowance unavailable.');
-    await storage.put('budget',{...state,until,reserved:state.reserved+extra,requests:state.requests+1});
-    await storage.setAlarm(until);
-    await storage.sync();
-    if(!c.running){
-      await c.interceptOutboundHttps('api.mistral.ai',this.ctx.exports.MistralEgress);
-      c.start({image:c.images.base,instance:'basic',enableInternet:false,env:{
-        ENABLE_VIBE_ADAPTER:'true',CONTAINER_TOKEN:this.env.CONTAINER_TOKEN,
-        BRIDGE_MODEL_LIMITS:this.env.BRIDGE_MODEL_LIMITS??'{}',
-        SSL_CERT_FILE:'/etc/cloudflare/certs/cloudflare-containers-ca.crt',
-        MISTRAL_API_KEY:'intercept-only'
-      }});
-    }
-    await c.setInactivityTimeout(idleMs);
-  }
-  async fetch(request){
-    const url=new URL(request.url);
-    // Serialize startup with stop, but keep network I/O and streams outside the lock.
-    const reply=await this.ctx.blockConcurrencyWhile(()=>this.#admit(url.pathname));
-    if(reply)return reply;
-    const port=this.ctx.container.getTcpPort(8080);
-    for(let i=0;i<100;i++){
-      if(!this.ctx.container.running)throw Error('Container stopped');
-      let response;
+    await c.setInactivityTimeout(IDLE_MS);
+    await this.ctx.storage.put('run', { start: Date.now(), last: Date.now(), token });
+    const deadline = Date.now() + READY_MS;
+    while (Date.now() < deadline && c.running) {
       try {
-        response=await port.fetch(new Request('http://container/health'));
-        await response.body?.cancel();
-      }catch{/* The port may not be listening during cold start. */}
-      if(response?.ok){
-        url.protocol='http:';url.host='container';url.search='';
-        const forwarded=new Request(url,request);
-        forwarded.headers.delete('host');
-        return port.fetch(forwarded);
-      }
-      await new Promise(resolve=>setTimeout(resolve,300));
+        const r = await c.getTcpPort(8080).fetch('http://container/ready', { headers: { authorization: `Bearer ${token}` } });
+        if (r.ok) return (await r.json()).version;
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
-    throw Error('Container startup timeout');
+    if (c.running) await c.destroy('not ready');
+    return null;
+  }
+
+  // Cold start only, so a version change never interrupts a request. A candidate must pass the guard and list
+  // models (no inference) before it is approved; if it fails, the last approved version starts instead.
+  async ensureRunning() {
+    if (this.ctx.container.running) return;
+    await this.closeRun();
+    const v = await this.ctx.storage.get(['approved', 'candidate', 'rejected']);
+    const pinned = this.env.VIBE_PIN || null;
+    const tries = pinned ? [pinned] : [...new Set([v.get('candidate'), v.get('approved'), null].filter(x => x !== undefined))];
+    for (const version of tries) {
+      const started = await this.start(version);
+      if (started) {
+        if (!pinned && started !== v.get('approved')) await this.ctx.storage.put({ approved: started, previous: v.get('approved') ?? null });
+        if (version === v.get('candidate')) await this.ctx.storage.delete('candidate');
+        return;
+      }
+      await this.closeRun();
+      if (version && version === v.get('candidate')) {
+        await this.ctx.storage.put('rejected', [...(v.get('rejected') ?? []), version]);
+        await this.ctx.storage.delete('candidate');
+      }
+    }
+    throw new Error('Vibe did not start');
+  }
+
+  async fetch(request) {
+    if (!this.ctx.container.running) await this.closeRun();
+    const { used, live } = await this.hours();
+    const limit = Number(this.env.MONTHLY_HOURS) * 3_600_000;
+    if (used + live >= limit) return json(429, `Monthly limit of ${this.env.MONTHLY_HOURS} container hours reached; it resets on the 1st (UTC).`);
+    this.ctx.waitUntil(this.checkForUpdate().catch(() => {}));
+    try {
+      await (this.starting ??= this.ensureRunning().finally(() => { this.starting = null; }));
+    } catch {
+      return json(503, 'Vibe is unavailable: its subscription sign-in or start failed.');
+    }
+    const run = await this.ctx.storage.get('run');
+    const response = await this.ctx.container.getTcpPort(8080).fetch(new Request(request, {
+      headers: { ...Object.fromEntries(request.headers), authorization: `Bearer ${run.token}` },
+    }));
+    const touch = () => this.ctx.storage.put('run', { ...run, last: Date.now() });
+    const { readable, writable } = new TransformStream({ flush: touch });
+    this.ctx.waitUntil(response.body?.pipeTo(writable).catch(touch) ?? touch());
+    return new Response(response.body ? readable : null, response);
   }
 }

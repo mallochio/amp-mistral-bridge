@@ -1,79 +1,60 @@
 # amp-mistral-bridge
 
-Experimental, single-user OpenAI Chat Completions adapter for Amp/Puck using the actual Mistral Vibe ACP harness and the published Apache-2.0 [pi-mistral-bridge](https://www.npmjs.com/package/@anierbeck/pi-mistral-bridge) provider implementation.
+Use the models of a Mistral Vibe subscription in Amp, billed to the Vibe allowance and never to a Mistral API key. A Cloudflare Worker serves an OpenAI Chat Completions endpoint; behind it, an on-demand Cloudflare Container runs the genuine Mistral Vibe CLI over its agent protocol (ACP) and translates each request and its tool calls.
 
-**Not a production-ready provider.** The adapter is disabled by default. No Mistral credentials, Amp settings, or Cloudflare resources are included or changed. Familiarity with a third-party ACP client does not establish that Mistral permits exposing the subscriber harness as a generic model API, or that usage will be charged to Vibe rather than API allowance. Obtain written confirmation before using a subscription with this arrangement.
-
-## Architecture
-
-```text
-Amp/Puck (Chat Completions) -> HTTPS Worker (private bearer token)
-    -> one Durable Object -> demand-start Cloudflare Container
-        -> Node adapter -> pi-mistral-bridge 0.5.0
-            -> genuine vibe-acp 3.2.7 via stdio
-            -> Vibe provider configured by the account owner
-        <- scoped local MCP function bridge for client tools
+```
+Amp ──JWT──▶ Worker (checks Amp's token) ──▶ Durable Object ──▶ Container: server.mjs ⇄ Vibe ACP ──▶ Mistral
+                                                  ▲  encrypted sign-in                   │ egress only via the Worker's allowlist
+                                                  └──────────── each refresh ─────────────┘
 ```
 
-The Worker is only an authenticated transport. A normal inference request starts an isolated bridge session in a temporary directory. If Vibe requests a client function, the Node adapter exposes an OpenAI tool call with a new random ID, parks the running ACP prompt, and waits for the matching tool result. It checks the echoed transcript, model and tool definitions. If a pending call is lost or expires, the adapter returns HTTP 409 rather than replaying a tool. An independent user turn uses a fresh ACP session with the supplied history.
+## How it works
 
-The upstream provider guide describes an unscoped namespace. Vibe 3.2.7 actually publishes per-session namespaces such as `mcp_pi_1`. The adapter adds a discovery instruction: use `search_tool_functions` (best_match, details) and then the exact discovered TypeScript path.
+- **Only the owner's Amp connection gets in.** Amp sends a short-lived RS256 token (workload identity federation). `auth.mjs` checks the signature against Amp's published keys, the issuer, the audience (this Worker's origin), the owner's subject, the expiry and `token_use`, before anything can wake the container. Only `GET /v1/models` and `POST /v1/chat/completions` are served. Amp's token never reaches the container, which gets a random bearer token per start.
+- **Only the subscription is used.** `container/guard.py` runs before Vibe and refuses to start unless Vibe's sign-in is the subscription (OIDC) sign-in in a dedicated file store, with no API key, no Vibe `.env`, only first-party Mistral providers, and exactly the approved Vibe version. There is no API-key fallback.
+- **Models come from Vibe.** The guard fetches the model catalog Vibe uses for the signed-in account and writes the models the plan covers, with Vibe's context limits. Models locked behind another plan are left out. `/v1/models` returns exactly those.
+- **The sign-in survives the container sleeping.** Mistral rotates the refresh token every time Vibe refreshes (about every 15 minutes of use). The container sends Vibe's sign-in files to the Durable Object whenever Vibe rewrites them, and after each request. The Durable Object stores them encrypted with AES-GCM under the `STATE_KEY` secret and hands them back when it starts the container. Keep exactly one copy of a sign-in: a stale copy elsewhere must never be used or signed out with `vibe logout`, because that would revoke the live one.
+- **Outbound traffic is limited.** The container starts without Internet access. Its HTTP and HTTPS go through the Worker's `Egress` entrypoint, which allows only Mistral's API, sign-in, console and Vibe config hosts, plus PyPI for Vibe updates.
+- **Vibe stays warm and the container sleeps when idle.** One Vibe process serves all turns and is recycled every 32 turns. The container stops 10 minutes after the last request (a cold start takes about 30 seconds). Vibe's own tools are disabled and any permission request is denied. Its prompt uses Vibe's minimal system prompt, which saves about 1,400 prompt tokens per request; the remaining ~6,200 come from Vibe's built-in harness.
+- **Tool calls work as in OpenAI's API.** Client tools from the request are offered to Vibe through a per-request local MCP server. When Vibe calls one, the response ends with `tool_calls`; the continuation request with the tool result starts a fresh Vibe session with the transcript. A continuation must come from the same Amp thread within an hour, or it gets HTTP 409. One turn runs at a time; a concurrent request gets HTTP 429.
+- **Monthly hours are capped.** The Durable Object counts container running time per calendar month (UTC) and refuses requests with HTTP 429 once `MONTHLY_HOURS` is reached.
 
-The pinned upstream 0.5.0 release opens a new MCP scope empty and calls `session/new` before `setTools`; Vibe can cache that empty list. The adapter's compatibility shim publishes each turn's tools before the scope returns, using async-local context to separate concurrent turns. Revalidate and remove this shim when upgrading the pinned upstream dependency.
+## Cost
 
-## Test locally (no account needed)
+Container time is billed only while it runs: memory and disk by the provisioned size (0.5 vCPU, 640 MiB, 2 GB), CPU by actual use. With Overleaf's container using about 3 GiB-hours of memory and 11 GB-hours of disk a month, the Workers Paid plan's included 25 GiB-hours, 200 GB-hours and 375 vCPU-minutes cover about 35 running hours. At the cap of 150 hours a month, the extra is about 72 GiB-hours of memory ($0.65) and 111 GB-hours of disk ($0.03), and CPU stays within the included minutes (an idle container uses about 0.001 vCPU, a turn about half a CPU-second). That is about $0.67 above the $5 plan, below the $1 target. Change `MONTHLY_HOURS` in `wrangler.jsonc` to move the cap.
 
-Run the HTTP tests and Worker syntax check locally with Node 24 before pushing. GitHub Actions no longer runs them on pushes or pull requests.
+## Deploy
+
+Needs Node 24, Docker and Wrangler logged in to the account. Run the checks with `npm test`.
+
+1. `npx wrangler deploy` builds the container image (`container/Dockerfile`) and deploys the Worker `amp-vibe` on the account's `workers.dev` address.
+2. Set the secrets with `npx wrangler secret put <NAME>`:
+   - `AMP_SUBJECT`: the `sub` Amp shows in the Custom URL connection's workload identity setup, such as `model-provider:user:<id>`.
+   - `STATE_KEY`: a random 256-bit key, for example from `openssl rand -base64 32`.
+3. Move in a subscription sign-in (below).
+4. In Amp, add a Custom URL connection with the Chat Completions format, base URL `https://amp-vibe.<subdomain>.workers.dev/v1` and **Workload Identity Federation**, then run Check Access.
+
+### Move in a sign-in
+
+Sign in once on any machine with Vibe's official device flow, in a folder used for nothing else, and choose the subscription sign-in, not an API key:
 
 ```sh
-npm ci --ignore-scripts
-npm run check
+export VIBE_HOME="$(mktemp -d)" VIBE_TOKEN_STORE=file
+HOME="$VIBE_HOME" VIBE_CLI_OIDC_FLOW=device uvx --from mistral-vibe vibe --setup
+python3 -c 'import base64,json,os,sys; h=os.environ["VIBE_HOME"]; sys.stdout.write(base64.b64encode(json.dumps({n: open(f"{h}/{n}").read() for n in ("oidc_tokens.json","auth_mechanism.json")}).encode()).decode())' | npx wrangler secret put SEED_SIGN_IN
+rm -rf "$VIBE_HOME"   # delete the local copy; do not run vibe logout
 ```
 
-The separate ACP integration test requires Python 3.12, uv and Linux with unprivileged user/network namespaces:
+The next container start stores the seed encrypted and uses it from then on. Delete the secret afterwards with `npx wrangler secret delete SEED_SIGN_IN`. A seed is applied only once, so a forgotten secret can't roll the sign-in back.
 
-```sh
-uv tool install --python 3.12 mistral-vibe==3.2.7
-ACP_BINARY="$(command -v vibe-acp)" npm run test:real
-```
+## Updates and rollback
 
-The test runs Vibe's Mistral backend against a synthetic endpoint with a dummy key, a temporary home, private PID namespace and `/proc`, and loopback-only networking. It needs Linux user, network, PID and mount namespaces. It does not isolate the entire filesystem. Vibe discovers a client function, streams the call and resumes with the result. A fresh turn must recover a random value from the tool history. See [test evidence](TEST-RESULTS.md).
+Once a day, a request checks PyPI for a newer stable `mistral-vibe`. A newer version becomes the candidate for the next cold start, so a running request is never interrupted. At that start the container installs the candidate, and the Durable Object approves it only after it passes the guard and Vibe starts and lists models, none of which uses allowance. If the candidate fails, it is marked rejected and the last approved version starts instead. The Docker image bakes in a known-good version as the final fallback.
 
-## Amp/Puck connection (after permission and hardening)
+To roll back, set `VIBE_PIN` in `wrangler.jsonc` (or in the dashboard under the Worker's variables) to a version such as `3.2.10` and deploy; the next cold start uses only that version. Clear it to resume automatic updates. To move the baked version, change `VIBE_VERSION` in `container/Dockerfile` and deploy. A deploy doesn't restart a running container: the new image starts at the next cold start, at most 10 minutes after the last request.
 
-Before entering a live key, verify authenticated ingress, filesystem and process isolation, credential containment, tool denials and default-deny egress on the actual host using synthetic inference. Confirm Amp's servers can reach it. A private [orb portal](https://ampcode.com/docs/orbs/portals) requires an Amp browser session; a gateway bearer token alone does not establish access. Do not publish a portal or change routing without approval. Tool requests and continuations require a nonblank `x-amp-thread-id`.
+## Remove
 
-1. Verify a tool-capable model ID from authenticated `GET /v1/models` and its limits independently against the provider and Vibe config. Pi can substitute 128000/8192 even for a 32768/1024 model. Set the non-secret Worker variable `BRIDGE_MODEL_LIMITS` to a JSON **string** keyed by exact ACP IDs. The offline example is `{"local-test":{"max_input_tokens":24576,"max_output_tokens":1024}}`. Reserve room for Vibe instructions, tools and generation. Unconfigured IDs are marked unavailable for tools and cannot run. Only use verified live values for live routing.
-2. In personal [Model Routing](https://ampcode.com/docs/customize/model-routing), add a separate inactive Custom URL connection. Use the HTTPS Worker base ending in `/v1`, format `chat-completions` (Amp appends `/chat/completions`) and enter only the gateway secret in the masked API key field. Amp sends it as a bearer token. Refresh Models List calls `/v1/models` and can start the container.
-3. Use exactly `custom/puck-vibe-acp-4c77 -> local-test`, replacing only `local-test` with the verified provider ID. Do not select a suggested existing model or wildcard. For deterministic discovery, set the connection's `modelMetadataOverlays` entry for `custom/puck-vibe-acp-4c77` to `{"maxInputTokens":24576,"maxOutputTokens":1024,"toolCall":true,"supportsImageInput":false,"reasoning":false}` with the same replaced limits. Amp needs both limits and tool support to offer an unknown model under Other Models.
-4. Only after approval, use Check Access on that exact mapping (a **live one-token inference request**), then activate only this connection. Select it in one [Puck conversation's composer](https://ampcode.com/docs/model-selector), leaving defaults, speed and priorities alone. Verify a harmless time lookup and a follow-up asking for the returned value. Correlate both turns with `x-amp-thread-id`, the bridge tool call and the returned result. Check Access, selector visibility and synthetic tests alone do not prove Puck works.
-
-## Authentication and billing
-
-[Mistral documents ACP clients](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides) and account or API-key authentication. This does not specifically authorize a hosted Chat Completions relay. [EEA consumer terms](https://legal.mistral.ai/terms/eu-consumers-terms-of-service) exclude APIs and Studio and restrict third-party access. [Commercial terms §2.2](https://legal.mistral.ai/terms/commercial-terms-of-service) restrict key transfers, Vibe integrations offered to third parties and granting third-party access. Confirm the applicable agreement and get written permission for subscription use here, including the hosting arrangement and billing classification. This container supports API-key authentication only.
-
-[Mistral billing](https://docs.mistral.ai/admin/billing-usage/subscriptions) assigns third-party tools and harnesses to API usage. Pro and Team have separate Vibe and API allowances. Budget for API usage and possible prepaid overage with pay-as-you-go enabled; otherwise usage can stop. With an eligible account, an API key **inside Vibe** retains ACP, Vibe prompts and MCP discovery. Direct Amp-to-Mistral API routing skips that harness. A tool turn may trigger several billable inferences. The example disables background session titles.
-
-## Cloudflare deployment design
-
-One named Durable Object starts a Basic container on demand under the [Durable Object scheduling policy](https://developers.cloudflare.com/containers/configuration/scheduling-policy/). [Cold starts](https://developers.cloudflare.com/containers/concepts/architecture/) often take 1–3 seconds plus application work; the Worker polls readiness up to 100 times at 300 ms intervals. Vibe discovery and process startup add latency even when warm. The container stops after 120 seconds of DO inactivity. Memory and disk bill through that idle period. A restart loses parked prompts even if the DO name stays the same.
-
-[Workers Paid ($5/month)](https://developers.cloudflare.com/containers/platform/pricing/) includes 25 GiB-hours memory, 375 active vCPU-minutes and 200 GB-hours disk per month. Basic provisions 1 GiB, ¼ vCPU and 4 GB: 25 running hours reach the memory allowance and use 100 GB-hours disk, assuming no other consumption. Additional GiB-seconds cost $0.0000025, active vCPU-seconds $0.000020 and GB-seconds $0.00000007. Worker, DO, logging and regional egress charges can also apply. No account usage or deployment was checked. The Dockerfile pins Vibe and npm dependencies but uses a floating uv bootstrap image.
-
-The Worker reserves runtime before it forwards a request: 5.5 minutes from the request (startup, the adapter's request deadline and the idle tail), with overlapping requests paying only for the extension. It refuses requests past 20 reserved hours or 10,000 requests in a UTC calendar month, and a Durable Object alarm destroys the container when the reservation ends. `GET /admin/usage` reports the reservation, and `POST /admin/stop` and `POST /admin/resume` pause and resume the bridge; all three need a separate `ADMIN_TOKEN`. The container starts with `enableInternet: false`. Its only outbound route is an intercept for `api.mistral.ai` that allows `GET /v1/models` and `POST /v1/chat/completions`, adds the real key inside the Worker and refuses redirects, so the container never receives `MISTRAL_API_KEY`. These controls ran only against in-memory bindings in `test/worker.test.mjs`, not on Cloudflare, and the reservation is the Worker's own bookkeeping, not a Cloudflare billing cap.
-
-**Do not turn this on yet.** The configuration ships with `ENABLE_VIBE_ADAPTER=false`. The egress handler reserves up to eight provider inference attempts per stored pilot, including Check Access, retries and failures. The tested conversation needed six including the simulated access check. `/admin/usage` reports `attempts` and `pilotLimit`. Neither month rollover nor resume refills this allowance. This limits calls, not tokens or dollars. Require an enforceable combined hosting and inference bound before any live test. Vibe can still advertise native tools despite `disabled_tools`.
-
-Once authorized and hardened, the intended setup is to provision separate random Worker `GATEWAY_TOKEN`, `CONTAINER_TOKEN` and `ADMIN_TOKEN` secrets (the Worker refuses to run unless all four secrets differ) and use a **documented Vibe CLI credential** as `MISTRAL_API_KEY` only if Mistral confirms that credential and this deployment mode are appropriate. Never scrape or export browser session tokens. The Worker passes only the container credential to the container at runtime and keeps the Vibe credential in the egress intercept; no secrets belong in Git, images, or public logs. Review Cloudflare's usage/billing settings and container instance size before deploying.
-
-## Known limitations
-
-- Offline integration tested, not a live Amp/Puck request, model quality, account billing, or deployed container.
-- Single user, two in-memory active sessions, 45-second client tool continuation deadline; container restart discards pending turn state. Slow tools/parallel calls need further work. Cache/catalog and fresh ACP startup overhead can be noticeable.
-- Text only; no custom response formats, forced tool choice, images, files, audio, reasoning deltas or sampling controls. `max_tokens` or `max_completion_tokens` caps each Vibe agent inference, not the sum across a turn. A continuation inherits the cap and cannot change it. `stream_options.include_usage` reports Pi usage, not a billing ledger. Input limits guide Amp, not a server tokenizer. Pi can truncate long history (200,000 characters) and tool results.
-- Some native Vibe tools remain visible to the model. The adapter configures restricted permissions and an empty local read allowlist, but the prototype is not a security boundary. Do not mount private data, share credentials, or enable public/multi-user service. No secrets in tests.
-- Two-level bearer authentication is intended, not a substitute for rate limits, key rotation, authorization, security testing, or account-level usage controls.
-- MCP tools run in the actual Amp client, not the container; this means the client must enforce its own approval policies.
-
-## Attribution
-The adapter depends on the published pi-mistral-bridge package; upstream code is not vendored. See that package for its Apache-2.0 license, implementation and limitations. Mistral, Vibe, Amp and Cloudflare are independent products; this is an unofficial experimental bridge.
+1. In Amp, delete the Custom URL connection.
+2. `npx wrangler delete amp-vibe` deletes the Worker, its Durable Object with the stored sign-in, and its secrets. Then delete the container application and its images if they remain: `npx wrangler containers list`, `npx wrangler containers delete <ID>`, `npx wrangler containers images list` and `npx wrangler containers images delete <IMAGE>:<TAG>`.
+3. Optionally revoke the Vibe sign-in in Mistral's admin console. Nothing runs anywhere else.

@@ -1,18 +1,24 @@
 {
-  "name": "amp-mistral-bridge",
-  "main": "./worker.mjs",
-  "compatibility_date": "2026-12-18",
-  "limits": { "cpu_ms": 100 },
-  "vars": { "ENABLE_VIBE_ADAPTER": "false" },
+  "name": "amp-vibe",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-30",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  // Secrets, set with `wrangler secret put`: AMP_SUBJECT (Amp's sub claim for the owner's connection) and
+  // STATE_KEY (base64 AES-256 key for the stored sign-in). SEED_SIGN_IN only once, to move a sign-in in.
+  "vars": {
+    // Container hours per month; see README for the cost calculation.
+    "MONTHLY_HOURS": "150",
+    // Set to a Vibe version, such as "3.2.10", to run only that version (rollback).
+    "VIBE_PIN": ""
+  },
   "containers": [
     {
       "class_name": "VibeContainer",
       "scheduling_policy": "durable_object",
-      "images": { "base": { "dockerfile": "./Dockerfile" } }
+      "images": { "base": { "dockerfile": "./container/Dockerfile", "build_context": "./container" } }
     }
   ],
-  "durable_objects": {
-    "bindings": [{ "name": "VIBE", "class_name": "VibeContainer" }]
-  },
+  "durable_objects": { "bindings": [{ "name": "VIBE", "class_name": "VibeContainer" }] },
   "exports": { "VibeContainer": { "type": "durable-object", "storage": "sqlite" } }
 }

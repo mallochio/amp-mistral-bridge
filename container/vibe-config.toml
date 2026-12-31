@@ -1,9 +1,19 @@
+# Vibe runs only as a model behind Amp: its own tools are off and denied, and its prompt is the minimal one.
+active_model = "mistral-5-0-flash"
 enable_telemetry = false
 enable_otel = false
 enable_auto_approve = false
 default_approval_policy = "ask"
 outside_workdir = "deny"
 disabled_tools = ["bash", "write_file", "edit", "read_file", "skill", "todo", "web_search", "subagent", "web_fetch"]
+system_prompt_id = "minimal"
+include_project_context = false
+include_commit_signature = false
+enable_subagents = false
+enable_background_processes = false
+enable_connectors = false
+enable_update_checks = false
+strict_config = true
 [experiments]
 enable = false
 [session_logging]

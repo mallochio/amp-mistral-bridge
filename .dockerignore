@@ -1,9 +1,0 @@
-node_modules
-.git
-.dev.vars
-.env*
-test*
-README.md
-wrangler.jsonc
-worker.mjs
-*.zip

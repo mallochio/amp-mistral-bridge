@@ -1,15 +1,14 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-import {createServer} from '../src/server.mjs';
-import {Adapter} from '../src/bridge.mjs';
-const request=async({enabled=true,auth='Bearer test',path='/v1/chat/completions',method='POST',data={model:'fixture',messages:[{role:'user',content:'hi'}]}}={})=>{
+import {createServer} from '../container/server.mjs';
+import {Adapter} from '../container/bridge.mjs';
+const request=async({auth='Bearer test',path='/v1/chat/completions',method='POST',data={model:'fixture',messages:[{role:'user',content:'hi'}]}}={})=>{
   const adapter={models:async()=>[{id:'fixture',object:'model',context_length:32768,max_output_tokens:1024}],async *complete(){yield {type:'text',text:'Hi'};yield {type:'final',message:{role:'assistant',content:'Hi'},finish:'stop',usage:{input:1,output:1,totalTokens:2}}}};
-  const {server}=createServer({adapter,enabled,token:'test'});server.listen(0,'127.0.0.1');await once(server,'listening');
+  const {server}=createServer({adapter,token:'test'});server.listen(0,'127.0.0.1');await once(server,'listening');
   try{const r=await fetch('http://127.0.0.1:'+server.address().port+path,{method,headers:{authorization:auth,'content-type':'application/json'},...(method==='POST'?{body:JSON.stringify(data)}:{})});return {status:r.status,text:await r.text()}}finally{server.closeAllConnections();server.close()}
 };
 test('auth gates requests',async()=>assert.equal((await request({auth:'Bearer wrong'})).status,401));
-test('disabled by default/explicit opt-in',async()=>assert.equal((await request({enabled:false})).status,403));
 test('models discovery response',async()=>assert.equal(JSON.parse((await request({method:'GET',path:'/v1/models'})).text).data[0].id,'fixture'));
 test('nonstream response',async()=>assert.equal(JSON.parse((await request()).text).choices[0].message.content,'Hi'));
 test('SSE framing and completion',async()=>{const r=await request({data:{model:'fixture',messages:[{role:'user',content:'hi'}],stream:true}});assert.match(r.text,/"content":"Hi"/);assert.match(r.text,/\[DONE\]/)});
@@ -24,8 +23,8 @@ test('only thread-bound tool requests can start or resume ACP',async()=>{
 test('multimodal input rejected rather than silently discarded',async()=>{
   const a=new Adapter();await assert.rejects(a.complete({model:'fixture',messages:[{role:'user',content:[{type:'image_url',image_url:{url:'ignored'}}]}]}).next(),{status:400});
 });
-test('reject invalid limits and unconfigured models before ACP startup',async()=>{
-  const a=new Adapter({limits:{fixture:{max_input_tokens:1000,max_output_tokens:128}}});
+test('reject invalid limits and models Vibe does not offer before a turn starts',async()=>{
+  const a=new Adapter();a.limits=new Map([['fixture',{max_input_tokens:1000,max_output_tokens:128}]]);
   const body={model:'fixture',messages:[{role:'user',content:'hi'}]};
   for(const options of [{max_tokens:0},{max_completion_tokens:129},{max_tokens:1.5},{max_tokens:2,max_completion_tokens:1}]){
     await assert.rejects(a.complete({...body,...options}).next(),{status:400});
